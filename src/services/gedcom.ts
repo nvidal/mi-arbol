@@ -1,9 +1,15 @@
 import type {
+  DocumentCategory,
+  EvidenceDocument,
   Family,
   FamilyTreeData,
   GedcomImportSummary,
   Gender,
+  GeoCoords,
+  LifeEvent,
   Person,
+  PersonEvent,
+  PersonEventType,
 } from '../types/genealogy';
 import { extractYear, toGedcomDate } from '../utils/dates';
 
@@ -98,6 +104,61 @@ function stripXref(val: string): string {
   return val.trim().replace(/^@/, '').replace(/@$/, '');
 }
 
+function parseGedcomCoord(val: string | undefined, negHemisphere: 'S' | 'W'): number | undefined {
+  if (!val) return undefined;
+  const clean = val.trim().toUpperCase();
+  const match = clean.match(/^([NSEW])?\s*(-?\d+(?:\.\d+)?)$/);
+  if (!match) return undefined;
+  const hemi = match[1];
+  const num = parseFloat(match[2]);
+  if (!Number.isFinite(num)) return undefined;
+  if (hemi === negHemisphere) return -Math.abs(num);
+  if (hemi === 'N' || hemi === 'E') return Math.abs(num);
+  return num;
+}
+
+function formatGedcomLat(lat: number): string {
+  return `${lat < 0 ? 'S' : 'N'}${Math.abs(lat).toFixed(4)}`;
+}
+
+function formatGedcomLng(lng: number): string {
+  return `${lng < 0 ? 'W' : 'E'}${Math.abs(lng).toFixed(4)}`;
+}
+
+function parsePlaceCoords(placeNode?: GedcomNode): GeoCoords | undefined {
+  if (!placeNode) return undefined;
+  const mapNode = findChild(placeNode, 'MAP');
+  if (!mapNode) return undefined;
+  const lat = parseGedcomCoord(findChild(mapNode, 'LATI')?.value, 'S');
+  const lng = parseGedcomCoord(findChild(mapNode, 'LONG')?.value, 'W');
+  if (lat === undefined || lng === undefined) return undefined;
+  return { lat, lng, precision: 'city', source: 'gedcom' };
+}
+
+function parseGedcomCategory(abbr?: string): DocumentCategory {
+  const allowed: DocumentCategory[] = [
+    'birth_cert',
+    'death_cert',
+    'marriage_cert',
+    'baptism',
+    'passenger_list',
+    'immigration',
+    'census',
+    'photo',
+    'other',
+  ];
+  const clean = (abbr || '').trim().toLowerCase() as DocumentCategory;
+  if (allowed.includes(clean)) return clean;
+  if (clean.includes('pasajer') || clean.includes('barco') || clean.includes('ship')) return 'passenger_list';
+  if (clean.includes('nacim') || clean.includes('birth')) return 'birth_cert';
+  if (clean.includes('defunc') || clean.includes('death')) return 'death_cert';
+  if (clean.includes('matrim') || clean.includes('marr')) return 'marriage_cert';
+  if (clean.includes('baut') || clean.includes('bapt')) return 'baptism';
+  if (clean.includes('censo') || clean.includes('census')) return 'census';
+  if (clean.includes('inmig') || clean.includes('pasaporte')) return 'immigration';
+  return 'other';
+}
+
 function parseGedcomName(nameNode?: GedcomNode): {
   firstName: string;
   lastName: string;
@@ -115,7 +176,6 @@ function parseGedcomName(nameNode?: GedcomNode): {
   const maid = findChild(nameNode, '_MAID')?.value.trim();
   const nick = findChild(nameNode, 'NICK')?.value.trim();
 
-  // Standard GEDCOM format: "Given Names /Surname/ Suffix"
   const slashMatch = raw.match(/^(.*?)\s*\/([^/]*)\/(.*)$/);
   let firstName = givn || '';
   let lastName = surn || '';
@@ -129,7 +189,6 @@ function parseGedcomName(nameNode?: GedcomNode): {
     lastName = parts.slice(1).join(' ');
   }
 
-  // MyHeritage sometimes stores maiden name in SURN and married name in _MARNM; Linaje exports _MAID
   const maidenName =
     maid || (marnm && surn && marnm.toLowerCase() !== surn.toLowerCase() ? surn : undefined);
 
@@ -160,9 +219,10 @@ export function parseGedcom(rawText: string, fileName?: string): GedcomImportSum
     );
   }
 
-  // First pass: collect top-level NOTE and OBJE records for pointer resolution
+  const now = new Date().toISOString();
   const noteMap: Record<string, string> = {};
   const mediaMap: Record<string, string> = {};
+  const documents: Record<string, EvidenceDocument> = {};
   let sourceName = 'Importación GEDCOM';
   let headerTitle: string | undefined;
 
@@ -184,10 +244,44 @@ export function parseGedcom(rawText: string, fileName?: string): GedcomImportSum
       if (fileUrl && /^https?:\/\//i.test(fileUrl)) {
         mediaMap[node.xref] = fileUrl;
       }
+    } else if (node.tag === 'SOUR' && node.xref) {
+      const titleNode = findChild(node, 'TITL');
+      const title = titleNode ? extractNodeText(titleNode) : node.value.trim() || `Fuente ${node.xref}`;
+      const abbr = findChild(node, 'ABBR')?.value.trim();
+      const authNode = findChild(node, 'AUTH');
+      const archiveRef = authNode ? extractNodeText(authNode) : undefined;
+      const dateVal = findChild(node, '_DATE')?.value.trim();
+      const placeVal = findChild(node, '_PLAC')?.value.trim();
+      const textNode = findChild(node, 'TEXT') || findChild(node, 'NOTE');
+      let transcription: string | undefined;
+      if (textNode) {
+        const v = textNode.value.trim();
+        transcription = v.startsWith('@') && v.endsWith('@') ? noteMap[stripXref(v)] : extractNodeText(textNode);
+      }
+
+      let externalUrl: string | undefined;
+      const objeNode = findChild(node, 'OBJE');
+      if (objeNode) {
+        const f = findChild(objeNode, 'FILE')?.value.trim();
+        if (f && /^https?:\/\//i.test(f)) externalUrl = f;
+      }
+
+      documents[node.xref] = {
+        id: node.xref,
+        title,
+        category: parseGedcomCategory(abbr),
+        date: dateVal || undefined,
+        place: placeVal || undefined,
+        archiveRef: archiveRef || undefined,
+        transcription: transcription || undefined,
+        externalUrl,
+        storageKind: externalUrl ? 'external' : 'none',
+        createdAt: now,
+        updatedAt: now,
+      };
     }
   }
 
-  const now = new Date().toISOString();
   const people: Record<string, Person> = {};
   const families: Record<string, Family> = {};
   let earliestYear: number | undefined;
@@ -200,6 +294,39 @@ export function parseGedcom(rawText: string, fileName?: string): GedcomImportSum
     if (latestYear === undefined || y > latestYear) latestYear = y;
   };
 
+  const extractDocRefs = (evNode: GedcomNode): string[] | undefined => {
+    const refs: string[] = [];
+    for (const sour of findChildren(evNode, 'SOUR')) {
+      const val = sour.value.trim();
+      if (val.startsWith('@') && val.endsWith('@')) {
+        const docId = stripXref(val);
+        if (documents[docId] && !refs.includes(docId)) {
+          refs.push(docId);
+        }
+      }
+    }
+    return refs.length > 0 ? refs : undefined;
+  };
+
+  const parseLifeEventNode = (ev: GedcomNode): LifeEvent | undefined => {
+    const date = findChild(ev, 'DATE')?.value.trim();
+    const placNode = findChild(ev, 'PLAC');
+    const place = placNode?.value.trim();
+    const coords = parsePlaceCoords(placNode);
+    const noteChild = findChild(ev, 'NOTE');
+    let note: string | undefined;
+    if (noteChild) {
+      const ref = stripXref(noteChild.value);
+      note = noteChild.value.startsWith('@') ? noteMap[ref] : extractNodeText(noteChild);
+    }
+    const documentIds = extractDocRefs(ev);
+    if (!date && !place && !note && !coords && !documentIds && ev.value.trim().toUpperCase() !== 'Y') {
+      return undefined;
+    }
+    trackYear(date);
+    return { date, place, coords, note, documentIds };
+  };
+
   // Parse INDI records
   for (const node of tree) {
     if (node.tag !== 'INDI') continue;
@@ -208,38 +335,69 @@ export function parseGedcom(rawText: string, fileName?: string): GedcomImportSum
     const { firstName, lastName, maidenName, nickname } = parseGedcomName(nameNode);
     const gender = parseGender(findChild(node, 'SEX')?.value);
 
-    const parseEvent = (tag: string) => {
+    const parseSingleEvent = (tag: string) => {
       const ev = findChild(node, tag);
-      if (!ev) return undefined;
-      const date = findChild(ev, 'DATE')?.value.trim();
-      const place = findChild(ev, 'PLAC')?.value.trim();
-      const noteChild = findChild(ev, 'NOTE');
-      let note: string | undefined;
-      if (noteChild) {
-        const ref = stripXref(noteChild.value);
-        note = noteChild.value.startsWith('@') ? noteMap[ref] : extractNodeText(noteChild);
-      }
-      if (!date && !place && !note && ev.value.trim().toUpperCase() !== 'Y') {
-        return undefined;
-      }
-      trackYear(date);
-      return { date, place, note };
+      return ev ? parseLifeEventNode(ev) : undefined;
     };
 
-    const birth = parseEvent('BIRT');
+    const birth = parseSingleEvent('BIRT');
     const deathNode = findChild(node, 'DEAT');
-    const death = parseEvent('DEAT');
-    const burial = parseEvent('BURI');
+    const death = parseSingleEvent('DEAT');
+    const burial = parseSingleEvent('BURI');
 
     const occuNode = findChild(node, 'OCCU');
     const occupation = occuNode ? extractNodeText(occuNode) || findChild(occuNode, 'PLAC')?.value.trim() : undefined;
 
-    const resiNode = findChild(node, 'RESI');
-    const residence = resiNode
-      ? findChild(resiNode, 'PLAC')?.value.trim() || extractNodeText(resiNode) || undefined
+    const resiNodes = findChildren(node, 'RESI');
+    const firstResi = resiNodes[0];
+    const residence = firstResi
+      ? findChild(firstResi, 'PLAC')?.value.trim() || extractNodeText(firstResi) || undefined
       : undefined;
 
-    // Combine NOTE entries
+    // Parse extra person events: EMIG, IMMI, BAPM/CHR, NATU, and dated/documented RESI
+    const events: PersonEvent[] = [];
+    const tagToType: { tag: string; type: PersonEventType }[] = [
+      { tag: 'EMIG', type: 'emigration' },
+      { tag: 'IMMI', type: 'immigration' },
+      { tag: 'BAPM', type: 'baptism' },
+      { tag: 'CHR', type: 'baptism' },
+      { tag: 'NATU', type: 'naturalization' },
+      { tag: 'RESI', type: 'residence' },
+    ];
+    for (const mapping of tagToType) {
+      for (const evNode of findChildren(node, mapping.tag)) {
+        const parsedEv = parseLifeEventNode(evNode);
+        if (!parsedEv) continue;
+        // Skip first simple undated RESI without coords/docs so residence doesn't duplicate
+        if (
+          mapping.tag === 'RESI' &&
+          !parsedEv.date &&
+          !parsedEv.coords &&
+          !parsedEv.documentIds &&
+          !parsedEv.note &&
+          evNode === firstResi
+        ) {
+          continue;
+        }
+        const label = findChild(evNode, 'TYPE')?.value.trim() || undefined;
+        const vessel = findChild(evNode, '_VESL')?.value.trim() || undefined;
+        const port = findChild(evNode, '_PORT')?.value.trim() || undefined;
+        const destNode = findChild(evNode, '_DEST');
+        const destinationPlace = destNode?.value.trim() || undefined;
+        const destinationCoords = parsePlaceCoords(destNode);
+        events.push({
+          ...parsedEv,
+          id: `E${events.length + 1}`,
+          type: mapping.type,
+          label,
+          vessel,
+          port,
+          destinationPlace,
+          destinationCoords,
+        });
+      }
+    }
+
     const noteParts: string[] = [];
     for (const n of findChildren(node, 'NOTE')) {
       const v = n.value.trim();
@@ -252,7 +410,8 @@ export function parseGedcom(rawText: string, fileName?: string): GedcomImportSum
       }
     }
 
-    // Check OBJE for photo URL (MyHeritage exports photo URLs inside OBJE -> FILE)
+    const personDocIds = extractDocRefs(node);
+
     let photoUrl: string | undefined;
     for (const obje of findChildren(node, 'OBJE')) {
       const refVal = obje.value.trim();
@@ -272,7 +431,6 @@ export function parseGedcom(rawText: string, fileName?: string): GedcomImportSum
       }
     }
 
-    // Determine living status
     const birthYear = extractYear(birth?.date);
     const currentYear = new Date().getFullYear();
     const isDeceased =
@@ -296,6 +454,8 @@ export function parseGedcom(rawText: string, fileName?: string): GedcomImportSum
       residence: residence || undefined,
       bio: noteParts.length > 0 ? noteParts.join('\n\n') : undefined,
       photoUrl,
+      events: events.length > 0 ? events : undefined,
+      documentIds: personDocIds,
       createdAt: now,
       updatedAt: now,
     };
@@ -315,25 +475,10 @@ export function parseGedcom(rawText: string, fileName?: string): GedcomImportSum
       .filter((cid) => Boolean(cid) && Boolean(people[cid]));
 
     const marrNode = findChild(node, 'MARR');
-    let marriage: Family['marriage'];
-    if (marrNode) {
-      const date = findChild(marrNode, 'DATE')?.value.trim();
-      const place = findChild(marrNode, 'PLAC')?.value.trim();
-      trackYear(date);
-      if (date || place) {
-        marriage = { date, place };
-      }
-    }
+    const marriage = marrNode ? parseLifeEventNode(marrNode) : undefined;
 
     const divNode = findChild(node, 'DIV');
-    let divorce: Family['divorce'];
-    if (divNode) {
-      const date = findChild(divNode, 'DATE')?.value.trim();
-      const place = findChild(divNode, 'PLAC')?.value.trim();
-      if (date || place) {
-        divorce = { date, place };
-      }
-    }
+    const divorce = divNode ? parseLifeEventNode(divNode) : undefined;
 
     const validP1 = partner1Id && people[partner1Id] ? partner1Id : undefined;
     const validP2 = partner2Id && people[partner2Id] ? partner2Id : undefined;
@@ -358,7 +503,6 @@ export function parseGedcom(rawText: string, fileName?: string): GedcomImportSum
     throw new Error('No se encontraron personas (registros INDI) en el archivo GEDCOM.');
   }
 
-  // Pick a sensible root person (first living person with parents, or person with most connections)
   let rootPersonId = peopleList[0].id;
   const childSet = new Set<string>();
   const parentSet = new Set<string>();
@@ -393,6 +537,7 @@ export function parseGedcom(rawText: string, fileName?: string): GedcomImportSum
       },
       people,
       families,
+      documents: Object.keys(documents).length > 0 ? documents : undefined,
     },
     peopleCount: peopleList.length,
     familiesCount: Object.keys(families).length,
@@ -424,15 +569,58 @@ function writeMultilineTag(lines: string[], level: number, tag: string, text: st
   });
 }
 
+function writePlaceAndMap(lines: string[], level: number, place?: string, coords?: GeoCoords) {
+  if (place) {
+    lines.push(`${level} PLAC ${place}`);
+    if (coords) {
+      lines.push(`${level + 1} MAP`);
+      lines.push(`${level + 2} LATI ${formatGedcomLat(coords.lat)}`);
+      lines.push(`${level + 2} LONG ${formatGedcomLng(coords.lng)}`);
+    }
+  } else if (coords) {
+    lines.push(`${level} PLAC`);
+    lines.push(`${level + 1} MAP`);
+    lines.push(`${level + 2} LATI ${formatGedcomLat(coords.lat)}`);
+    lines.push(`${level + 2} LONG ${formatGedcomLng(coords.lng)}`);
+  }
+}
+
+function writeEventDetails(lines: string[], level: number, ev: LifeEvent, validDocs: Record<string, EvidenceDocument>) {
+  if (ev.date) lines.push(`${level} DATE ${toGedcomDate(ev.date)}`);
+  writePlaceAndMap(lines, level, ev.place, ev.coords);
+  if (ev.note) writeMultilineTag(lines, level, 'NOTE', ev.note);
+  for (const docId of ev.documentIds || []) {
+    if (validDocs[docId]) lines.push(`${level} SOUR @${docId}@`);
+  }
+}
+
+function eventTypeToGedcomTag(type: PersonEventType): string {
+  switch (type) {
+    case 'emigration':
+      return 'EMIG';
+    case 'immigration':
+      return 'IMMI';
+    case 'residence':
+      return 'RESI';
+    case 'baptism':
+      return 'BAPM';
+    case 'naturalization':
+      return 'NATU';
+    default:
+      return 'EVEN';
+  }
+}
+
 export function exportGedcom(data: FamilyTreeData): string {
   const lines: string[] = [];
+  const validDocs = data.documents || {};
   const today = new Date();
   const months = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
   const gedToday = `${today.getDate()} ${months[today.getMonth()]} ${today.getFullYear()}`;
 
   lines.push('0 HEAD');
   lines.push('1 SOUR Linaje');
-  lines.push('2 VERS 1.0');
+  lines.push('2 VERS 1.1');
   lines.push('2 NAME Linaje — Árbol Genealógico Propio');
   lines.push(`1 DATE ${gedToday}`);
   lines.push('1 CHAR UTF-8');
@@ -440,7 +628,6 @@ export function exportGedcom(data: FamilyTreeData): string {
   lines.push('2 VERS 5.5.1');
   lines.push('2 FORM LINEAGE-LINKED');
 
-  // Precompute FAMC and FAMS lookups
   const famcMap: Record<string, string[]> = {};
   const famsMap: Record<string, string[]> = {};
   for (const fam of Object.values(data.families)) {
@@ -468,26 +655,23 @@ export function exportGedcom(data: FamilyTreeData): string {
     if (person.nickname) lines.push(`2 NICK ${person.nickname}`);
     lines.push(`1 SEX ${person.gender}`);
 
-    if (person.birth && (person.birth.date || person.birth.place)) {
+    if (person.birth && (person.birth.date || person.birth.place || person.birth.coords || person.birth.documentIds?.length)) {
       lines.push('1 BIRT');
-      if (person.birth.date) lines.push(`2 DATE ${toGedcomDate(person.birth.date)}`);
-      if (person.birth.place) lines.push(`2 PLAC ${person.birth.place}`);
+      writeEventDetails(lines, 2, person.birth, validDocs);
     }
 
-    if (!person.isLiving || person.death?.date || person.death?.place) {
-      if (person.death?.date || person.death?.place) {
+    if (!person.isLiving || person.death?.date || person.death?.place || person.death?.coords || person.death?.documentIds?.length) {
+      if (person.death && (person.death.date || person.death.place || person.death.coords || person.death.documentIds?.length)) {
         lines.push('1 DEAT');
-        if (person.death.date) lines.push(`2 DATE ${toGedcomDate(person.death.date)}`);
-        if (person.death.place) lines.push(`2 PLAC ${person.death.place}`);
+        writeEventDetails(lines, 2, person.death, validDocs);
       } else {
         lines.push('1 DEAT Y');
       }
     }
 
-    if (person.burial && (person.burial.date || person.burial.place)) {
+    if (person.burial && (person.burial.date || person.burial.place || person.burial.coords || person.burial.documentIds?.length)) {
       lines.push('1 BURI');
-      if (person.burial.date) lines.push(`2 DATE ${toGedcomDate(person.burial.date)}`);
-      if (person.burial.place) lines.push(`2 PLAC ${person.burial.place}`);
+      writeEventDetails(lines, 2, person.burial, validDocs);
     }
 
     if (person.occupation) {
@@ -499,8 +683,29 @@ export function exportGedcom(data: FamilyTreeData): string {
       lines.push(`2 PLAC ${person.residence}`);
     }
 
+    for (const ev of person.events || []) {
+      const tag = eventTypeToGedcomTag(ev.type);
+      lines.push(`1 ${tag}`);
+      if (ev.label) lines.push(`2 TYPE ${ev.label}`);
+      writeEventDetails(lines, 2, ev, validDocs);
+      if (ev.vessel) lines.push(`2 _VESL ${ev.vessel}`);
+      if (ev.port) lines.push(`2 _PORT ${ev.port}`);
+      if (ev.destinationPlace || ev.destinationCoords) {
+        lines.push(`2 _DEST${ev.destinationPlace ? ` ${ev.destinationPlace}` : ''}`);
+        if (ev.destinationCoords) {
+          lines.push('3 MAP');
+          lines.push(`4 LATI ${formatGedcomLat(ev.destinationCoords.lat)}`);
+          lines.push(`4 LONG ${formatGedcomLng(ev.destinationCoords.lng)}`);
+        }
+      }
+    }
+
     if (person.bio) {
       writeMultilineTag(lines, 1, 'NOTE', person.bio);
+    }
+
+    for (const docId of person.documentIds || []) {
+      if (validDocs[docId]) lines.push(`1 SOUR @${docId}@`);
     }
 
     if (person.photoUrl && /^https?:\/\//i.test(person.photoUrl)) {
@@ -524,19 +729,31 @@ export function exportGedcom(data: FamilyTreeData): string {
     for (const cid of fam.childrenIds) {
       lines.push(`1 CHIL @${cid}@`);
     }
-    if (fam.marriage && (fam.marriage.date || fam.marriage.place)) {
+    if (fam.marriage && (fam.marriage.date || fam.marriage.place || fam.marriage.coords || fam.marriage.documentIds?.length)) {
       lines.push('1 MARR');
-      if (fam.marriage.date) lines.push(`2 DATE ${toGedcomDate(fam.marriage.date)}`);
-      if (fam.marriage.place) lines.push(`2 PLAC ${fam.marriage.place}`);
+      writeEventDetails(lines, 2, fam.marriage, validDocs);
     }
     if (fam.status === 'divorced' || fam.divorce?.date || fam.divorce?.place) {
-      if (fam.divorce?.date || fam.divorce?.place) {
+      if (fam.divorce && (fam.divorce.date || fam.divorce.place || fam.divorce.coords)) {
         lines.push('1 DIV');
-        if (fam.divorce.date) lines.push(`2 DATE ${toGedcomDate(fam.divorce.date)}`);
-        if (fam.divorce.place) lines.push(`2 PLAC ${fam.divorce.place}`);
+        writeEventDetails(lines, 2, fam.divorce, validDocs);
       } else {
         lines.push('1 DIV Y');
       }
+    }
+  }
+
+  for (const doc of Object.values(validDocs)) {
+    lines.push(`0 @${doc.id}@ SOUR`);
+    writeMultilineTag(lines, 1, 'TITL', doc.title);
+    lines.push(`1 ABBR ${doc.category}`);
+    if (doc.archiveRef) writeMultilineTag(lines, 1, 'AUTH', doc.archiveRef);
+    if (doc.date) lines.push(`1 _DATE ${doc.date}`);
+    if (doc.place) lines.push(`1 _PLAC ${doc.place}`);
+    if (doc.transcription) writeMultilineTag(lines, 1, 'TEXT', doc.transcription);
+    if (doc.externalUrl && /^https?:\/\//i.test(doc.externalUrl)) {
+      lines.push('1 OBJE');
+      lines.push(`2 FILE ${doc.externalUrl}`);
     }
   }
 

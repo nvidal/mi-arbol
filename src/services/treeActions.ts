@@ -1,9 +1,19 @@
-import type { Family, FamilyTreeData, Gender, Person } from '../types/genealogy';
+import type {
+  DocumentTargetRef,
+  EvidenceDocument,
+  Family,
+  FamilyTreeData,
+  Gender,
+  GeoCoords,
+  Person,
+  PersonEvent,
+} from '../types/genealogy';
 
-export function nextId(prefix: 'I' | 'F', existing: Record<string, unknown>): string {
+export function nextId(prefix: 'I' | 'F' | 'S' | 'E', existing: Record<string, unknown>): string {
   let max = 0;
+  const re = new RegExp(`^${prefix}(\\d+)$`);
   for (const key of Object.keys(existing)) {
-    const match = key.match(new RegExp(`^${prefix}(\\d+)$`));
+    const match = key.match(re);
     if (match) {
       const num = parseInt(match[1], 10);
       if (num > max) max = num;
@@ -39,6 +49,8 @@ export function createPersonRecord(
     residence: partial.residence?.trim() || undefined,
     bio: partial.bio?.trim() || undefined,
     photoUrl: partial.photoUrl,
+    events: partial.events,
+    documentIds: partial.documentIds,
     createdAt: now,
     updatedAt: now,
   };
@@ -127,6 +139,312 @@ export function updateFamilyRecord(
   };
 }
 
+/* ==================== PERSON EVENTS (Migrations / Residences / Baptism) ==================== */
+
+export function addPersonEvent(
+  data: FamilyTreeData,
+  personId: string,
+  partial: Omit<PersonEvent, 'id'>
+): { data: FamilyTreeData; event: PersonEvent } {
+  const person = data.people[personId];
+  const existingEvents = person?.events || [];
+  const existingMap: Record<string, boolean> = {};
+  for (const p of Object.values(data.people)) {
+    for (const ev of p.events || []) existingMap[ev.id] = true;
+  }
+  const id = nextId('E', existingMap);
+  const event: PersonEvent = {
+    ...partial,
+    id,
+    place: partial.place?.trim() || undefined,
+    date: partial.date?.trim() || undefined,
+    label: partial.label?.trim() || undefined,
+    destinationPlace: partial.destinationPlace?.trim() || undefined,
+    vessel: partial.vessel?.trim() || undefined,
+    port: partial.port?.trim() || undefined,
+    note: partial.note?.trim() || undefined,
+  };
+
+  if (!person) {
+    return { data, event };
+  }
+
+  const now = new Date().toISOString();
+  return {
+    event,
+    data: {
+      ...data,
+      meta: { ...data.meta, updatedAt: now },
+      people: {
+        ...data.people,
+        [personId]: {
+          ...person,
+          events: [...existingEvents, event],
+          updatedAt: now,
+        },
+      },
+    },
+  };
+}
+
+export function deletePersonEvent(
+  data: FamilyTreeData,
+  personId: string,
+  eventId: string
+): FamilyTreeData {
+  const person = data.people[personId];
+  if (!person || !person.events) return data;
+  const now = new Date().toISOString();
+  return {
+    ...data,
+    meta: { ...data.meta, updatedAt: now },
+    people: {
+      ...data.people,
+      [personId]: {
+        ...person,
+        events: person.events.filter((ev) => ev.id !== eventId),
+        updatedAt: now,
+      },
+    },
+  };
+}
+
+/* ==================== EVIDENCE DOCUMENTS & PLACE CACHE ==================== */
+
+function appendUniqueId(list: string[] | undefined, id: string): string[] {
+  if (!list) return [id];
+  return list.includes(id) ? list : [...list, id];
+}
+
+function removeId(list: string[] | undefined, id: string): string[] | undefined {
+  if (!list) return undefined;
+  const filtered = list.filter((item) => item !== id);
+  return filtered.length > 0 ? filtered : undefined;
+}
+
+export function linkDocumentToTarget(
+  data: FamilyTreeData,
+  docId: string,
+  target: DocumentTargetRef
+): FamilyTreeData {
+  const now = new Date().toISOString();
+  if (target.kind === 'family_marriage') {
+    const fam = data.families[target.familyId];
+    if (!fam) return data;
+    return {
+      ...data,
+      meta: { ...data.meta, updatedAt: now },
+      families: {
+        ...data.families,
+        [target.familyId]: {
+          ...fam,
+          marriage: {
+            ...(fam.marriage || {}),
+            documentIds: appendUniqueId(fam.marriage?.documentIds, docId),
+          },
+        },
+      },
+    };
+  }
+
+  const person = data.people[target.personId];
+  if (!person) return data;
+
+  if (target.kind === 'person_birth') {
+    return updatePersonRecord(data, person.id, {
+      birth: {
+        ...(person.birth || {}),
+        documentIds: appendUniqueId(person.birth?.documentIds, docId),
+      },
+    });
+  }
+
+  if (target.kind === 'person_death') {
+    return updatePersonRecord(data, person.id, {
+      death: {
+        ...(person.death || {}),
+        documentIds: appendUniqueId(person.death?.documentIds, docId),
+      },
+    });
+  }
+
+  if (target.kind === 'person_event') {
+    const events = (person.events || []).map((ev) =>
+      ev.id === target.eventId
+        ? { ...ev, documentIds: appendUniqueId(ev.documentIds, docId) }
+        : ev
+    );
+    return updatePersonRecord(data, person.id, { events });
+  }
+
+  return updatePersonRecord(data, person.id, {
+    documentIds: appendUniqueId(person.documentIds, docId),
+  });
+}
+
+export function unlinkDocumentFromTarget(
+  data: FamilyTreeData,
+  docId: string,
+  target: DocumentTargetRef
+): FamilyTreeData {
+  const now = new Date().toISOString();
+  if (target.kind === 'family_marriage') {
+    const fam = data.families[target.familyId];
+    if (!fam || !fam.marriage) return data;
+    return {
+      ...data,
+      meta: { ...data.meta, updatedAt: now },
+      families: {
+        ...data.families,
+        [target.familyId]: {
+          ...fam,
+          marriage: {
+            ...fam.marriage,
+            documentIds: removeId(fam.marriage.documentIds, docId),
+          },
+        },
+      },
+    };
+  }
+
+  const person = data.people[target.personId];
+  if (!person) return data;
+
+  if (target.kind === 'person_birth' && person.birth) {
+    return updatePersonRecord(data, person.id, {
+      birth: { ...person.birth, documentIds: removeId(person.birth.documentIds, docId) },
+    });
+  }
+
+  if (target.kind === 'person_death' && person.death) {
+    return updatePersonRecord(data, person.id, {
+      death: { ...person.death, documentIds: removeId(person.death.documentIds, docId) },
+    });
+  }
+
+  if (target.kind === 'person_event' && person.events) {
+    return updatePersonRecord(data, person.id, {
+      events: person.events.map((ev) =>
+        ev.id === target.eventId ? { ...ev, documentIds: removeId(ev.documentIds, docId) } : ev
+      ),
+    });
+  }
+
+  return updatePersonRecord(data, person.id, {
+    documentIds: removeId(person.documentIds, docId),
+  });
+}
+
+export function upsertDocument(
+  data: FamilyTreeData,
+  docInput: Partial<EvidenceDocument> & { title: string; category: EvidenceDocument['category'] },
+  target?: DocumentTargetRef
+): { data: FamilyTreeData; doc: EvidenceDocument } {
+  const now = new Date().toISOString();
+  const existingDocs = data.documents || {};
+  const id = docInput.id && existingDocs[docInput.id] ? docInput.id : docInput.id || nextId('S', existingDocs);
+  const existing = existingDocs[id];
+
+  const doc: EvidenceDocument = {
+    id,
+    title: docInput.title.trim(),
+    category: docInput.category,
+    date: docInput.date?.trim() || undefined,
+    place: docInput.place?.trim() || undefined,
+    archiveRef: docInput.archiveRef?.trim() || undefined,
+    transcription: docInput.transcription?.trim() || undefined,
+    externalUrl: docInput.externalUrl?.trim() || undefined,
+    storageKind: docInput.storageKind || existing?.storageKind || (docInput.externalUrl ? 'external' : 'none'),
+    mimeType: docInput.mimeType ?? existing?.mimeType,
+    fileName: docInput.fileName ?? existing?.fileName,
+    fileSize: docInput.fileSize ?? existing?.fileSize,
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  };
+
+  let nextData: FamilyTreeData = {
+    ...data,
+    meta: { ...data.meta, updatedAt: now },
+    documents: {
+      ...existingDocs,
+      [id]: doc,
+    },
+  };
+
+  if (target) {
+    nextData = linkDocumentToTarget(nextData, id, target);
+  }
+
+  return { data: nextData, doc };
+}
+
+export function deleteDocumentRecord(data: FamilyTreeData, docId: string): FamilyTreeData {
+  if (!data.documents || !data.documents[docId]) return data;
+  const now = new Date().toISOString();
+  const nextDocs = { ...data.documents };
+  delete nextDocs[docId];
+
+  const nextPeople: Record<string, Person> = {};
+  for (const [pid, person] of Object.entries(data.people)) {
+    nextPeople[pid] = {
+      ...person,
+      birth: person.birth
+        ? { ...person.birth, documentIds: removeId(person.birth.documentIds, docId) }
+        : undefined,
+      death: person.death
+        ? { ...person.death, documentIds: removeId(person.death.documentIds, docId) }
+        : undefined,
+      burial: person.burial
+        ? { ...person.burial, documentIds: removeId(person.burial.documentIds, docId) }
+        : undefined,
+      events: person.events?.map((ev) => ({
+        ...ev,
+        documentIds: removeId(ev.documentIds, docId),
+      })),
+      documentIds: removeId(person.documentIds, docId),
+    };
+  }
+
+  const nextFamilies: Record<string, Family> = {};
+  for (const [fid, fam] of Object.entries(data.families)) {
+    nextFamilies[fid] = {
+      ...fam,
+      marriage: fam.marriage
+        ? { ...fam.marriage, documentIds: removeId(fam.marriage.documentIds, docId) }
+        : undefined,
+      divorce: fam.divorce
+        ? { ...fam.divorce, documentIds: removeId(fam.divorce.documentIds, docId) }
+        : undefined,
+    };
+  }
+
+  return {
+    ...data,
+    meta: { ...data.meta, updatedAt: now },
+    people: nextPeople,
+    families: nextFamilies,
+    documents: Object.keys(nextDocs).length > 0 ? nextDocs : undefined,
+  };
+}
+
+export function setPlaceCoords(
+  data: FamilyTreeData,
+  placeKey: string,
+  coords: GeoCoords
+): FamilyTreeData {
+  const now = new Date().toISOString();
+  return {
+    ...data,
+    meta: { ...data.meta, updatedAt: now },
+    placeCache: {
+      ...(data.placeCache || {}),
+      [placeKey]: coords,
+    },
+  };
+}
+
+/* ==================== RELATIONSHIP LINKING ==================== */
+
 export function linkParent(
   data: FamilyTreeData,
   childId: string,
@@ -136,7 +454,6 @@ export function linkParent(
   const now = new Date().toISOString();
   const nextFamilies = { ...data.families };
 
-  // Find existing family where childId is already a child and has an open parent slot
   const existingFam = Object.values(nextFamilies).find((f) => f.childrenIds.includes(childId));
   const parentGender: Gender = data.people[parentId].gender;
 
@@ -151,7 +468,6 @@ export function linkParent(
     } else if (!existingFam.partner1Id) {
       nextFamilies[existingFam.id] = { ...existingFam, partner1Id: parentId };
     } else {
-      // Both slots filled: create a secondary parent family
       const fid = nextId('F', nextFamilies);
       nextFamilies[fid] = {
         id: fid,
@@ -162,7 +478,6 @@ export function linkParent(
       };
     }
   } else {
-    // Check if parentId already has a family where we can add childId? Better: create dedicated family or reuse single-parent family
     const fid = nextId('F', nextFamilies);
     nextFamilies[fid] = {
       id: fid,
@@ -196,7 +511,6 @@ export function linkSpouse(
   );
   if (alreadyLinked) return data;
 
-  // If personId has a single-parent family with children and no second partner, fill it
   const singleSlot = Object.values(nextFamilies).find(
     (f) => (f.partner1Id === personId && !f.partner2Id) || (f.partner2Id === personId && !f.partner1Id)
   );
@@ -236,7 +550,7 @@ export function linkChild(
   const now = new Date().toISOString();
   const nextFamilies = { ...data.families };
 
-  let targetFam =
+  const targetFam =
     (preferredFamilyId && nextFamilies[preferredFamilyId]) ||
     Object.values(nextFamilies).find((f) => f.partner1Id === parentId || f.partner2Id === parentId);
 
@@ -303,12 +617,32 @@ export function mergeTreeData(base: FamilyTreeData, incoming: FamilyTreeData): F
   const now = new Date().toISOString();
   const nextPeople = { ...base.people };
   const nextFamilies = { ...base.families };
+  const nextDocs: Record<string, EvidenceDocument> = { ...(base.documents || {}) };
   const personIdMap: Record<string, string> = {};
+  const docIdMap: Record<string, string> = {};
+
+  for (const [oldDocId, doc] of Object.entries(incoming.documents || {})) {
+    const newDocId = nextDocs[oldDocId] ? nextId('S', nextDocs) : oldDocId;
+    docIdMap[oldDocId] = newDocId;
+    nextDocs[newDocId] = { ...doc, id: newDocId, updatedAt: now };
+  }
+
+  const remapDocIds = (ids?: string[]) =>
+    ids?.map((d) => docIdMap[d]).filter(Boolean);
 
   for (const [oldId, p] of Object.entries(incoming.people)) {
     const newId = nextPeople[oldId] ? nextId('I', nextPeople) : oldId;
     personIdMap[oldId] = newId;
-    nextPeople[newId] = { ...p, id: newId, updatedAt: now };
+    nextPeople[newId] = {
+      ...p,
+      id: newId,
+      birth: p.birth ? { ...p.birth, documentIds: remapDocIds(p.birth.documentIds) } : undefined,
+      death: p.death ? { ...p.death, documentIds: remapDocIds(p.death.documentIds) } : undefined,
+      burial: p.burial ? { ...p.burial, documentIds: remapDocIds(p.burial.documentIds) } : undefined,
+      events: p.events?.map((ev) => ({ ...ev, documentIds: remapDocIds(ev.documentIds) })),
+      documentIds: remapDocIds(p.documentIds),
+      updatedAt: now,
+    };
   }
 
   for (const [oldFid, f] of Object.entries(incoming.families)) {
@@ -319,8 +653,19 @@ export function mergeTreeData(base: FamilyTreeData, incoming: FamilyTreeData): F
       partner1Id: f.partner1Id ? personIdMap[f.partner1Id] : undefined,
       partner2Id: f.partner2Id ? personIdMap[f.partner2Id] : undefined,
       childrenIds: f.childrenIds.map((c) => personIdMap[c]).filter(Boolean),
+      marriage: f.marriage
+        ? { ...f.marriage, documentIds: remapDocIds(f.marriage.documentIds) }
+        : undefined,
+      divorce: f.divorce
+        ? { ...f.divorce, documentIds: remapDocIds(f.divorce.documentIds) }
+        : undefined,
     };
   }
+
+  const mergedCache = {
+    ...(incoming.placeCache || {}),
+    ...(base.placeCache || {}),
+  };
 
   return {
     meta: {
@@ -329,5 +674,7 @@ export function mergeTreeData(base: FamilyTreeData, incoming: FamilyTreeData): F
     },
     people: nextPeople,
     families: nextFamilies,
+    documents: Object.keys(nextDocs).length > 0 ? nextDocs : undefined,
+    placeCache: Object.keys(mergedCache).length > 0 ? mergedCache : undefined,
   };
 }

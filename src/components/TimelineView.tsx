@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { FileText, Ship } from 'lucide-react';
 import type { FamilyTreeData } from '../types/genealogy';
 import { parseGenealogyDate } from '../utils/dates';
 import { getFullName } from '../utils/relationships';
@@ -6,21 +7,29 @@ import { getFullName } from '../utils/relationships';
 interface TimelineViewProps {
   data: FamilyTreeData;
   onSelectPerson: (id: string) => void;
+  onOpenDocument: (docId: string) => void;
 }
 
 interface TimelineEvent {
   id: string;
-  kind: 'birth' | 'marriage' | 'death';
+  kind: 'birth' | 'marriage' | 'death' | 'migration';
   year: number;
   sortKey: number;
   dateDisplay: string;
   title: string;
   place?: string;
+  vessel?: string;
   personId: string;
+  documentIds: string[];
 }
 
-export const TimelineView: React.FC<TimelineViewProps> = ({ data, onSelectPerson }) => {
-  const [filterKind, setFilterKind] = useState<'all' | 'birth' | 'marriage' | 'death'>('all');
+export const TimelineView: React.FC<TimelineViewProps> = ({
+  data,
+  onSelectPerson,
+  onOpenDocument,
+}) => {
+  const [filterKind, setFilterKind] = useState<'all' | 'birth' | 'marriage' | 'migration' | 'death'>('all');
+  const validDocs = useMemo(() => data.documents || {}, [data.documents]);
 
   const events = useMemo(() => {
     const list: TimelineEvent[] = [];
@@ -37,6 +46,40 @@ export const TimelineView: React.FC<TimelineViewProps> = ({ data, onSelectPerson
           title: `Nacimiento de ${getFullName(p)}`,
           place: p.birth?.place,
           personId: p.id,
+          documentIds: (p.birth?.documentIds || []).filter((id) => Boolean(validDocs[id])),
+        });
+      }
+
+      for (const ev of p.events || []) {
+        const ep = parseGenealogyDate(ev.date);
+        if (!ep?.year) continue;
+        const kind: TimelineEvent['kind'] =
+          ev.type === 'baptism' ? 'birth' : 'migration';
+        const titlePrefix =
+          ev.label ||
+          (ev.type === 'emigration'
+            ? 'Emigración'
+            : ev.type === 'immigration'
+              ? 'Inmigración'
+              : ev.type === 'baptism'
+                ? 'Bautismo'
+                : ev.type === 'naturalization'
+                  ? 'Naturalización'
+                  : 'Residencia');
+        const placeText = ev.destinationPlace
+          ? `${ev.place || 'Origen'} → ${ev.destinationPlace}`
+          : ev.place;
+        list.push({
+          id: `e-${p.id}-${ev.id}`,
+          kind,
+          year: ep.year,
+          sortKey: ep.sortKey,
+          dateDisplay: ep.display,
+          title: `${titlePrefix} de ${getFullName(p)}`,
+          place: placeText,
+          vessel: ev.vessel,
+          personId: p.id,
+          documentIds: (ev.documentIds || []).filter((id) => Boolean(validDocs[id])),
         });
       }
 
@@ -51,6 +94,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({ data, onSelectPerson
           title: `Fallecimiento de ${getFullName(p)}`,
           place: p.death?.place,
           personId: p.id,
+          documentIds: (p.death?.documentIds || []).filter((id) => Boolean(validDocs[id])),
         });
       }
     }
@@ -70,6 +114,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({ data, onSelectPerson
           title: `Matrimonio de ${names}`,
           place: f.marriage?.place,
           personId: (p1 || p2)!.id,
+          documentIds: (f.marriage?.documentIds || []).filter((id) => Boolean(validDocs[id])),
         });
       }
     }
@@ -77,9 +122,8 @@ export const TimelineView: React.FC<TimelineViewProps> = ({ data, onSelectPerson
     return list
       .filter((ev) => filterKind === 'all' || ev.kind === filterKind)
       .sort((a, b) => a.sortKey - b.sortKey);
-  }, [data, filterKind]);
+  }, [data, filterKind, validDocs]);
 
-  // Group by decade
   const grouped = useMemo(() => {
     const groups: { decade: string; items: TimelineEvent[] }[] = [];
     for (const ev of events) {
@@ -96,12 +140,13 @@ export const TimelineView: React.FC<TimelineViewProps> = ({ data, onSelectPerson
 
   return (
     <div className="page-scroll">
-      <div className="page-container" style={{ maxWidth: 820 }}>
+      <div className="page-container" style={{ maxWidth: 840 }}>
         <div className="page-header">
           <div>
             <h1 className="page-title">Línea de tiempo familiar</h1>
             <p className="page-subtitle">
-              Crónica de nacimientos, matrimonios y hitos registrados ({events.length} eventos).
+              Crónica de nacimientos, migraciones, matrimonios y hitos ({events.length}{' '}
+              {events.length === 1 ? 'evento' : 'eventos'}).
             </p>
           </div>
           <div className="segmented-control timeline-filters">
@@ -109,6 +154,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({ data, onSelectPerson
               [
                 ['all', 'Todos'],
                 ['birth', 'Nacimientos'],
+                ['migration', 'Migraciones'],
                 ['marriage', 'Matrimonios'],
                 ['death', 'Defunciones'],
               ] as const
@@ -148,13 +194,40 @@ export const TimelineView: React.FC<TimelineViewProps> = ({ data, onSelectPerson
                     }}
                   >
                     <span className={`timeline-dot dot-${ev.kind}`} />
-                    <div>
+                    <div style={{ minWidth: 0, flex: 1 }}>
                       <div style={{ fontFamily: 'var(--font-serif)', fontSize: 16.5, fontWeight: 600 }}>
                         {ev.title}
                       </div>
                       {ev.place && (
                         <div style={{ fontSize: 12.5, color: 'var(--ink-muted)', marginTop: 2 }}>
                           {ev.place}
+                        </div>
+                      )}
+                      {(ev.vessel || ev.documentIds.length > 0) && (
+                        <div className="timeline-meta-pills">
+                          {ev.vessel && (
+                            <span className="doc-badge doc-tone-slate" style={{ fontSize: 11 }}>
+                              <Ship size={11} style={{ marginRight: 4, verticalAlign: -1 }} />
+                              {ev.vessel}
+                            </span>
+                          )}
+                          {ev.documentIds.map((docId) => {
+                            const doc = validDocs[docId];
+                            if (!doc) return null;
+                            return (
+                              <button
+                                key={docId}
+                                type="button"
+                                className="doc-chip"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onOpenDocument(docId);
+                                }}
+                              >
+                                <FileText size={11} /> {doc.title}
+                              </button>
+                            );
+                          })}
                         </div>
                       )}
                     </div>

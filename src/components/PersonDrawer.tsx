@@ -6,15 +6,27 @@ import {
   Check,
   Crosshair,
   Edit3,
+  FilePlus2,
+  FileText,
   Heart,
   Home,
   MapPin,
   Plus,
+  Ship,
   Trash2,
   Unlink,
   X,
 } from 'lucide-react';
-import type { Family, FamilyTreeData, Gender, Person } from '../types/genealogy';
+import type {
+  DocumentCategory,
+  DocumentTargetRef,
+  Family,
+  FamilyTreeData,
+  Gender,
+  Person,
+  PersonEvent,
+  PersonEventType,
+} from '../types/genealogy';
 import { computeAge, formatDisplayDate, formatLifespan } from '../utils/dates';
 import {
   describeRelationship,
@@ -37,11 +49,20 @@ interface PersonDrawerProps {
   onClose: () => void;
   onSelectPerson: (id: string) => void;
   onFocusPerson: (id: string) => void;
+  onOpenInMap: (id: string) => void;
   onUpdatePerson: (id: string, updates: Partial<Person>) => void;
   onDeletePerson: (id: string) => void;
   onUpdateFamily: (familyId: string, updates: Partial<Family>) => void;
   onUnlinkRelation: (familyId: string, personId: string, role: 'partner' | 'child') => void;
   onRequestAddRelative: (personId: string, role: RelativeRoleToAdd) => void;
+  onOpenDocument: (docId: string) => void;
+  onAttachDocument: (
+    target: DocumentTargetRef,
+    defaultCategory?: DocumentCategory,
+    defaultTitle?: string
+  ) => void;
+  onAddEvent: (personId: string, event: Omit<PersonEvent, 'id'>) => void;
+  onDeleteEvent: (personId: string, eventId: string) => void;
 }
 
 function avatarToneClass(gender: Gender): string {
@@ -50,6 +71,15 @@ function avatarToneClass(gender: Gender): string {
   return 'avatar-u';
 }
 
+const EVENT_TYPE_LABELS: Record<PersonEventType, string> = {
+  emigration: 'Emigración / salida',
+  immigration: 'Inmigración / arribo',
+  residence: 'Residencia',
+  baptism: 'Bautismo',
+  naturalization: 'Naturalización',
+  other: 'Otro hito',
+};
+
 export const PersonDrawer: React.FC<PersonDrawerProps> = ({
   data,
   person,
@@ -57,17 +87,29 @@ export const PersonDrawer: React.FC<PersonDrawerProps> = ({
   onClose,
   onSelectPerson,
   onFocusPerson,
+  onOpenInMap,
   onUpdatePerson,
   onDeletePerson,
   onUpdateFamily,
   onUnlinkRelation,
   onRequestAddRelative,
+  onOpenDocument,
+  onAttachDocument,
+  onAddEvent,
+  onDeleteEvent,
 }) => {
   const [editing, setEditing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [editingFamilyId, setEditingFamilyId] = useState<string | null>(null);
   const [famDate, setFamDate] = useState('');
   const [famPlace, setFamPlace] = useState('');
+  const [addingEvent, setAddingEvent] = useState(false);
+  const [evType, setEvType] = useState<PersonEventType>('emigration');
+  const [evDate, setEvDate] = useState('');
+  const [evPlace, setEvPlace] = useState('');
+  const [evDestPlace, setEvDestPlace] = useState('');
+  const [evVessel, setEvVessel] = useState('');
+  const [evLabel, setEvLabel] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [form, setForm] = useState({
@@ -113,9 +155,28 @@ export const PersonDrawer: React.FC<PersonDrawerProps> = ({
   const children = getChildren(data, person.id);
   const kinship = describeRelationship(data, rootPersonId, person.id);
   const age = computeAge(person.birth?.date, person.death?.date, person.isLiving);
+  const validDocs = data.documents || {};
+  const hasAnyPlace = Boolean(
+    person.birth?.place ||
+      person.death?.place ||
+      person.residence ||
+      (person.events || []).some((e) => e.place || e.destinationPlace)
+  );
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
+    const keepBirth =
+      form.birthDate.trim() ||
+      form.birthPlace.trim() ||
+      person.birth?.coords ||
+      person.birth?.documentIds?.length;
+    const keepDeath =
+      !form.isLiving &&
+      (form.deathDate.trim() ||
+        form.deathPlace.trim() ||
+        person.death?.coords ||
+        person.death?.documentIds?.length);
+
     onUpdatePerson(person.id, {
       firstName: form.firstName.trim() || 'Sin nombre',
       lastName: form.lastName.trim(),
@@ -123,14 +184,20 @@ export const PersonDrawer: React.FC<PersonDrawerProps> = ({
       nickname: form.nickname.trim() || undefined,
       gender: form.gender,
       isLiving: form.isLiving,
-      birth:
-        form.birthDate.trim() || form.birthPlace.trim()
-          ? { date: form.birthDate.trim() || undefined, place: form.birthPlace.trim() || undefined }
-          : undefined,
-      death:
-        !form.isLiving && (form.deathDate.trim() || form.deathPlace.trim())
-          ? { date: form.deathDate.trim() || undefined, place: form.deathPlace.trim() || undefined }
-          : undefined,
+      birth: keepBirth
+        ? {
+            ...(person.birth || {}),
+            date: form.birthDate.trim() || undefined,
+            place: form.birthPlace.trim() || undefined,
+          }
+        : undefined,
+      death: keepDeath
+        ? {
+            ...(person.death || {}),
+            date: form.deathDate.trim() || undefined,
+            place: form.deathPlace.trim() || undefined,
+          }
+        : undefined,
       occupation: form.occupation.trim() || undefined,
       residence: form.residence.trim() || undefined,
       bio: form.bio.trim() || undefined,
@@ -158,13 +225,80 @@ export const PersonDrawer: React.FC<PersonDrawerProps> = ({
   };
 
   const saveFamilyEdit = (famId: string) => {
+    const fam = data.families[famId];
+    const hasContent =
+      famDate.trim() ||
+      famPlace.trim() ||
+      fam?.marriage?.coords ||
+      fam?.marriage?.documentIds?.length;
     onUpdateFamily(famId, {
-      marriage:
-        famDate.trim() || famPlace.trim()
-          ? { date: famDate.trim() || undefined, place: famPlace.trim() || undefined }
-          : undefined,
+      marriage: hasContent
+        ? {
+            ...(fam?.marriage || {}),
+            date: famDate.trim() || undefined,
+            place: famPlace.trim() || undefined,
+          }
+        : undefined,
     });
     setEditingFamilyId(null);
+  };
+
+  const handleCreateEvent = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!evPlace.trim() && !evDestPlace.trim()) return;
+    onAddEvent(person.id, {
+      type: evType,
+      label: evLabel.trim() || undefined,
+      date: evDate.trim() || undefined,
+      place: evPlace.trim() || undefined,
+      destinationPlace:
+        evType === 'emigration' || evType === 'immigration'
+          ? evDestPlace.trim() || undefined
+          : undefined,
+      vessel:
+        evType === 'emigration' || evType === 'immigration'
+          ? evVessel.trim() || undefined
+          : undefined,
+    });
+    setEvDate('');
+    setEvPlace('');
+    setEvDestPlace('');
+    setEvVessel('');
+    setEvLabel('');
+    setAddingEvent(false);
+  };
+
+  const renderDocRow = (
+    docIds: string[] | undefined,
+    target: DocumentTargetRef,
+    defaultCategory: DocumentCategory,
+    defaultTitle: string
+  ) => {
+    const existing = (docIds || []).filter((id) => Boolean(validDocs[id]));
+    return (
+      <div className="fact-docs-row">
+        {existing.map((docId) => {
+          const doc = validDocs[docId];
+          return (
+            <button
+              key={docId}
+              type="button"
+              className="doc-chip"
+              onClick={() => onOpenDocument(docId)}
+            >
+              <FileText size={11} /> {doc.title}
+            </button>
+          );
+        })}
+        <button
+          type="button"
+          className="doc-add-mini"
+          onClick={() => onAttachDocument(target, defaultCategory, defaultTitle)}
+        >
+          <FilePlus2 size={11} /> Doc
+        </button>
+      </div>
+    );
   };
 
   const renderPersonRow = (
@@ -258,13 +392,22 @@ export const PersonDrawer: React.FC<PersonDrawerProps> = ({
         >
           <Crosshair size={13} /> Centrar árbol aquí
         </button>
+        {hasAnyPlace && (
+          <button
+            id="btn-view-on-map"
+            className="btn btn-secondary btn-sm"
+            onClick={() => onOpenInMap(person.id)}
+          >
+            <MapPin size={13} /> Mapa
+          </button>
+        )}
         {!editing ? (
           <button
             id="btn-edit-person"
             className="btn btn-primary btn-sm"
             onClick={startEditing}
           >
-            <Edit3 size={13} /> Editar perfil
+            <Edit3 size={13} /> Editar
           </button>
         ) : (
           <button
@@ -454,26 +597,38 @@ export const PersonDrawer: React.FC<PersonDrawerProps> = ({
               <div className="fact-list">
                 <div className="fact-row">
                   <Calendar size={15} className="fact-icon" />
-                  <div>
+                  <div style={{ minWidth: 0, flex: 1 }}>
                     <div className="fact-label">Nacimiento</div>
                     <div className="fact-value">
                       {formatDisplayDate(person.birth?.date) || 'Fecha sin registrar'}
                       {age !== undefined && person.isLiving ? ` (${age} años)` : ''}
                     </div>
                     {person.birth?.place && <div className="fact-sub">{person.birth.place}</div>}
+                    {renderDocRow(
+                      person.birth?.documentIds,
+                      { kind: 'person_birth', personId: person.id },
+                      'birth_cert',
+                      `Partida de nacimiento — ${getFullName(person)}`
+                    )}
                   </div>
                 </div>
 
                 {!person.isLiving && (
                   <div className="fact-row">
                     <MapPin size={15} className="fact-icon" />
-                    <div>
+                    <div style={{ minWidth: 0, flex: 1 }}>
                       <div className="fact-label">Defunción</div>
                       <div className="fact-value">
                         {formatDisplayDate(person.death?.date) || 'Fallecido/a'}
                         {age !== undefined ? ` (a los ${age} años)` : ''}
                       </div>
                       {person.death?.place && <div className="fact-sub">{person.death.place}</div>}
+                      {renderDocRow(
+                        person.death?.documentIds,
+                        { kind: 'person_death', personId: person.id },
+                        'death_cert',
+                        `Partida de defunción — ${getFullName(person)}`
+                      )}
                     </div>
                   </div>
                 )}
@@ -507,6 +662,193 @@ export const PersonDrawer: React.FC<PersonDrawerProps> = ({
                 <div className="bio-box">{person.bio}</div>
               </section>
             )}
+
+            {/* Migrations & Extra Events */}
+            <section>
+              <div className="drawer-section-title">
+                <span>Migraciones y otros hitos ({person.events?.length || 0})</span>
+                <button
+                  type="button"
+                  id="btn-add-person-event"
+                  className="btn btn-ghost btn-sm"
+                  style={{ padding: '0 6px', height: 24, fontSize: 11.5 }}
+                  onClick={() => setAddingEvent((v) => !v)}
+                >
+                  <Plus size={12} /> {addingEvent ? 'Cerrar' : 'Agregar'}
+                </button>
+              </div>
+
+              {addingEvent && (
+                <form className="preview-box form-stack" style={{ marginTop: 0, marginBottom: 10, padding: 12 }} onSubmit={handleCreateEvent}>
+                  <div className="form-grid-2">
+                    <div className="field">
+                      <label htmlFor="ev-type-select">Tipo</label>
+                      <select
+                        id="ev-type-select"
+                        value={evType}
+                        onChange={(e) => setEvType(e.target.value as PersonEventType)}
+                      >
+                        {(Object.keys(EVENT_TYPE_LABELS) as PersonEventType[]).map((k) => (
+                          <option key={k} value={k}>
+                            {EVENT_TYPE_LABELS[k]}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label htmlFor="ev-date-input">Fecha</label>
+                      <input
+                        id="ev-date-input"
+                        placeholder="Ej: 14 oct 1937"
+                        value={evDate}
+                        onChange={(e) => setEvDate(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="ev-place-input">
+                      {evType === 'emigration' ? 'Lugar / puerto de salida' : 'Lugar'}
+                    </label>
+                    <input
+                      id="ev-place-input"
+                      placeholder="Ej: Vigo, España"
+                      value={evPlace}
+                      onChange={(e) => setEvPlace(e.target.value)}
+                    />
+                  </div>
+                  {(evType === 'emigration' || evType === 'immigration') && (
+                    <div className="form-grid-2">
+                      <div className="field">
+                        <label htmlFor="ev-dest-input">Destino / puerto de arribo</label>
+                        <input
+                          id="ev-dest-input"
+                          placeholder="Puerto de Montevideo, Uruguay"
+                          value={evDestPlace}
+                          onChange={(e) => setEvDestPlace(e.target.value)}
+                        />
+                      </div>
+                      <div className="field">
+                        <label htmlFor="ev-vessel-input">Barco / embarcación</label>
+                        <input
+                          id="ev-vessel-input"
+                          placeholder="Ej: Vapor Massilia"
+                          value={evVessel}
+                          onChange={(e) => setEvVessel(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                  )}
+                  <div className="field">
+                    <label htmlFor="ev-label-input">Etiqueta (opcional)</label>
+                    <input
+                      id="ev-label-input"
+                      placeholder="Ej: Travesía al Río de la Plata"
+                      value={evLabel}
+                      onChange={(e) => setEvLabel(e.target.value)}
+                    />
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => setAddingEvent(false)}>
+                      Cancelar
+                    </button>
+                    <button id="btn-save-person-event" type="submit" className="btn btn-primary btn-sm">
+                      Guardar hito
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {(person.events || []).length > 0 ? (
+                <div className="fact-list">
+                  {(person.events || []).map((ev) => (
+                    <div key={ev.id} className="fact-row">
+                      <Ship size={15} className="fact-icon" />
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                          <div className="fact-label">
+                            {ev.label || EVENT_TYPE_LABELS[ev.type]}
+                            {ev.date ? ` · ${formatDisplayDate(ev.date)}` : ''}
+                          </div>
+                          <button
+                            type="button"
+                            className="btn-icon"
+                            style={{ width: 22, height: 22, border: 'none' }}
+                            title="Eliminar hito"
+                            onClick={() => onDeleteEvent(person.id, ev.id)}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                        <div className="fact-value">
+                          {ev.destinationPlace
+                            ? `${ev.place || 'Origen'} → ${ev.destinationPlace}`
+                            : ev.place || 'Ubicación'}
+                        </div>
+                        {ev.vessel && <div className="fact-sub">Barco: {ev.vessel}</div>}
+                        {renderDocRow(
+                          ev.documentIds,
+                          { kind: 'person_event', personId: person.id, eventId: ev.id },
+                          ev.type === 'emigration' || ev.type === 'immigration'
+                            ? 'passenger_list'
+                            : ev.type === 'baptism'
+                              ? 'baptism'
+                              : 'census',
+                          ev.vessel
+                            ? `Lista de pasajeros — ${ev.vessel}`
+                            : `${ev.label || EVENT_TYPE_LABELS[ev.type]} — ${getFullName(person)}`
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : !addingEvent ? (
+                <p style={{ margin: 0, fontSize: 12.5, color: 'var(--ink-muted)' }}>
+                  Registrá viajes en barco, emigraciones o residencias históricas para verlos con flechas en el mapa.
+                </p>
+              ) : null}
+            </section>
+
+            {/* General Personal Documents */}
+            <section>
+              <div className="drawer-section-title">
+                <span>Documentos generales ({(person.documentIds || []).filter((id) => Boolean(validDocs[id])).length})</span>
+                <button
+                  type="button"
+                  id="btn-attach-general-doc"
+                  className="btn btn-ghost btn-sm"
+                  style={{ padding: '0 6px', height: 24, fontSize: 11.5 }}
+                  onClick={() =>
+                    onAttachDocument(
+                      { kind: 'person_general', personId: person.id },
+                      'other',
+                      `Documento — ${getFullName(person)}`
+                    )
+                  }
+                >
+                  <FilePlus2 size={12} /> Adjuntar
+                </button>
+              </div>
+              {(person.documentIds || []).filter((id) => Boolean(validDocs[id])).length > 0 ? (
+                <div className="fact-docs-row" style={{ marginTop: 0 }}>
+                  {(person.documentIds || [])
+                    .filter((id) => Boolean(validDocs[id]))
+                    .map((docId) => (
+                      <button
+                        key={docId}
+                        type="button"
+                        className="doc-chip"
+                        onClick={() => onOpenDocument(docId)}
+                      >
+                        <FileText size={11} /> {validDocs[docId].title}
+                      </button>
+                    ))}
+                </div>
+              ) : (
+                <p style={{ margin: 0, fontSize: 12.5, color: 'var(--ink-muted)' }}>
+                  Podés adjuntar censos, fotos o actas sin vincularlas a un evento puntual.
+                </p>
+              )}
+            </section>
 
             {/* Quick Add Relatives */}
             <section>
@@ -578,6 +920,12 @@ export const PersonDrawer: React.FC<PersonDrawerProps> = ({
                           ? `Casados ${formatDisplayDate(family.marriage.date)}${family.marriage.place ? ` · ${family.marriage.place}` : ''}`
                           : formatLifespan(sp.birth?.date, sp.death?.date, sp.isLiving) || 'Pareja',
                         () => onUnlinkRelation(family.id, sp.id, 'partner')
+                      )}
+                      {renderDocRow(
+                        family.marriage?.documentIds,
+                        { kind: 'family_marriage', familyId: family.id },
+                        'marriage_cert',
+                        `Acta de matrimonio — ${getFullName(person)} y ${getFullName(sp)}`
                       )}
                       {editingFamilyId === family.id ? (
                         <div className="preview-box" style={{ marginTop: 0, padding: 10 }}>

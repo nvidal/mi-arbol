@@ -2,35 +2,70 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Clock,
   GitBranch,
+  Map as MapIcon,
   Search,
   UploadCloud,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
-import type { ActiveView, Family, FamilyTreeData, Person } from './types/genealogy';
+import type {
+  ActiveView,
+  DocumentCategory,
+  DocumentTargetRef,
+  EvidenceDocument,
+  Family,
+  FamilyTreeData,
+  GeoCoords,
+  Person,
+  PersonEvent,
+} from './types/genealogy';
 import { createEmptyTree, SAMPLE_FAMILY_TREE } from './data/sampleTree';
-import { loadBundledPublicTree, loadSavedTree, saveTree } from './services/storage';
 import {
+  deleteDocumentBlob,
+  loadBundledPublicTree,
+  loadSavedTree,
+  saveDocumentBlob,
+  saveTree,
+} from './services/storage';
+import {
+  addPersonEvent,
   createPersonRecord,
+  deleteDocumentRecord,
+  deletePersonEvent,
   deletePersonRecord,
   linkChild,
+  linkDocumentToTarget,
   linkParent,
   linkSpouse,
   mergeTreeData,
   nextId,
+  setPlaceCoords,
   unlinkFromFamily,
   updateFamilyRecord,
   updatePersonRecord,
+  upsertDocument,
 } from './services/treeActions';
 import { formatLifespan } from './utils/dates';
 import { getFullName } from './utils/relationships';
 import { TreeCanvas } from './components/TreeCanvas';
+import { MapView } from './components/MapView';
 import { PersonDrawer, type RelativeRoleToAdd } from './components/PersonDrawer';
 import { AddRelativeModal } from './components/AddRelativeModal';
+import { DocumentViewerModal } from './components/DocumentViewerModal';
 import { DirectoryView } from './components/DirectoryView';
 import { TimelineView } from './components/TimelineView';
 import { ImportExportView } from './components/ImportExportView';
+
+interface DocModalState {
+  open: boolean;
+  mode: 'view' | 'create';
+  docId?: string;
+  target?: DocumentTargetRef;
+  defaultCategory?: DocumentCategory;
+  defaultTitle?: string;
+  instanceKey: number;
+}
 
 export function App() {
   const [treeData, setTreeData] = useState<FamilyTreeData>(SAMPLE_FAMILY_TREE);
@@ -45,6 +80,11 @@ export function App() {
     targetPersonId?: string;
     role?: RelativeRoleToAdd;
   }>({ open: false });
+  const [docModal, setDocModal] = useState<DocModalState>({
+    open: false,
+    mode: 'view',
+    instanceKey: 0,
+  });
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
@@ -194,6 +234,77 @@ export function App() {
     showToast(`Se fusionaron ${Object.keys(incoming.people).length} personas`);
   };
 
+  /* ==================== EVENTS, DOCUMENTS & GEOCODING HANDLERS ==================== */
+
+  const handleOpenDocument = (docId: string) => {
+    setDocModal((prev) => ({
+      open: true,
+      mode: 'view',
+      docId,
+      instanceKey: prev.instanceKey + 1,
+    }));
+  };
+
+  const handleAttachDocument = (
+    target: DocumentTargetRef,
+    defaultCategory?: DocumentCategory,
+    defaultTitle?: string
+  ) => {
+    setDocModal((prev) => ({
+      open: true,
+      mode: 'create',
+      target,
+      defaultCategory,
+      defaultTitle,
+      instanceKey: prev.instanceKey + 1,
+    }));
+  };
+
+  const handleSaveDocument = async (
+    docInput: Partial<EvidenceDocument> & { title: string; category: DocumentCategory },
+    target?: DocumentTargetRef,
+    blob?: Blob
+  ) => {
+    const existingDocs = treeData.documents || {};
+    const targetId =
+      docInput.id && existingDocs[docInput.id]
+        ? docInput.id
+        : docInput.id || nextId('S', existingDocs);
+
+    if (blob) {
+      await saveDocumentBlob(targetId, blob);
+    }
+
+    setTreeData((prev) => upsertDocument(prev, { ...docInput, id: targetId }, target).data);
+    showToast(docInput.id ? 'Documento actualizado' : 'Documento adjuntado');
+  };
+
+  const handleLinkDocument = (docId: string, target: DocumentTargetRef) => {
+    setTreeData((prev) => linkDocumentToTarget(prev, docId, target));
+    showToast('Documento vinculado');
+  };
+
+  const handleDeleteDocument = async (docId: string) => {
+    await deleteDocumentBlob(docId);
+    setTreeData((prev) => deleteDocumentRecord(prev, docId));
+    showToast('Documento eliminado');
+  };
+
+  const handleAddPersonEvent = (personId: string, event: Omit<PersonEvent, 'id'>) => {
+    setTreeData((prev) => addPersonEvent(prev, personId, event).data);
+    showToast('Hito registrado');
+  };
+
+  const handleDeletePersonEvent = (personId: string, eventId: string) => {
+    setTreeData((prev) => deletePersonEvent(prev, personId, eventId));
+    showToast('Hito eliminado');
+  };
+
+  const handleSavePlaceCoords = (placeKey: string, coords: GeoCoords) => {
+    setTreeData((prev) => setPlaceCoords(prev, placeKey, coords));
+    showToast('Ubicación guardada en el mapa');
+  };
+
   const commitTitleEdit = () => {
     const clean = titleDraft.trim();
     if (clean) {
@@ -279,6 +390,17 @@ export function App() {
           >
             <GitBranch size={15} />
             <span>Árbol</span>
+          </button>
+          <button
+            id="nav-map"
+            className={`nav-tab ${activeView === 'map' ? 'active' : ''}`}
+            onClick={() => {
+              setSelectedPersonId(undefined);
+              setActiveView('map');
+            }}
+          >
+            <MapIcon size={15} />
+            <span>Mapa</span>
           </button>
           <button
             id="nav-directory"
@@ -472,6 +594,17 @@ export function App() {
           />
         )}
 
+        {activeView === 'map' && (
+          <MapView
+            data={treeData}
+            focusPersonId={focusPersonId || treeData.meta.rootPersonId}
+            onSelectPerson={(id) => setSelectedPersonId(id)}
+            onOpenDocument={handleOpenDocument}
+            onAttachDocument={handleAttachDocument}
+            onSavePlaceCoords={handleSavePlaceCoords}
+          />
+        )}
+
         {activeView === 'directory' && (
           <DirectoryView
             data={treeData}
@@ -490,6 +623,7 @@ export function App() {
           <TimelineView
             data={treeData}
             onSelectPerson={(id) => setSelectedPersonId(id)}
+            onOpenDocument={handleOpenDocument}
           />
         )}
 
@@ -522,6 +656,13 @@ export function App() {
                 setSelectedPersonId(undefined);
               }
             }}
+            onOpenInMap={(id) => {
+              setFocusPersonId(id);
+              setActiveView('map');
+              if (window.innerWidth <= 960) {
+                setSelectedPersonId(undefined);
+              }
+            }}
             onUpdatePerson={handleUpdatePerson}
             onDeletePerson={handleDeletePerson}
             onUpdateFamily={handleUpdateFamily}
@@ -529,6 +670,10 @@ export function App() {
             onRequestAddRelative={(targetId, role) =>
               setModalState({ open: true, targetPersonId: targetId, role })
             }
+            onOpenDocument={handleOpenDocument}
+            onAttachDocument={handleAttachDocument}
+            onAddEvent={handleAddPersonEvent}
+            onDeleteEvent={handleDeletePersonEvent}
           />
         )}
       </main>
@@ -541,6 +686,23 @@ export function App() {
           onClose={() => setModalState({ open: false })}
           onCreateNew={handleCreateNewPerson}
           onLinkExisting={handleLinkExisting}
+        />
+      )}
+
+      {docModal.open && (
+        <DocumentViewerModal
+          key={docModal.instanceKey}
+          data={treeData}
+          mode={docModal.mode}
+          docId={docModal.docId}
+          target={docModal.target}
+          defaultCategory={docModal.defaultCategory}
+          defaultTitle={docModal.defaultTitle}
+          onClose={() => setDocModal((prev) => ({ ...prev, open: false }))}
+          onSaveDocument={handleSaveDocument}
+          onLinkExisting={handleLinkDocument}
+          onDeleteDocument={handleDeleteDocument}
+          onSelectPerson={(pid) => setSelectedPersonId(pid)}
         />
       )}
 

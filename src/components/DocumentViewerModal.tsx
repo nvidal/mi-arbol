@@ -34,7 +34,7 @@ interface DocumentViewerModalProps {
     docInput: Partial<EvidenceDocument> & { title: string; category: DocumentCategory },
     target?: DocumentTargetRef,
     blob?: Blob
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   onLinkExisting: (docId: string, target: DocumentTargetRef) => void;
   onDeleteDocument: (docId: string) => Promise<void>;
   onSelectPerson: (personId: string) => void;
@@ -192,7 +192,7 @@ export const DocumentViewerModal: React.FC<DocumentViewerModalProps> = ({
             ? 'external'
             : existingDoc?.storageKind || 'none';
 
-      await onSaveDocument(
+      const result = await onSaveDocument(
         {
           id: existingDoc?.id,
           title: title.trim(),
@@ -210,7 +210,9 @@ export const DocumentViewerModal: React.FC<DocumentViewerModalProps> = ({
         target,
         pendingBlob?.blob
       );
-      onClose();
+      if (result !== false) {
+        onClose();
+      }
     } finally {
       setSaving(false);
     }
@@ -238,10 +240,10 @@ export const DocumentViewerModal: React.FC<DocumentViewerModalProps> = ({
                 <span className="doc-date-mono">{formatDisplayDate(existingDoc.date)}</span>
               )}
               {existingDoc?.storageKind === 'indexeddb' && (
-                <span className="doc-storage-pill">Local</span>
+                <span className="doc-storage-pill">Archivo local</span>
               )}
               {existingDoc?.storageKind === 'r2' && (
-                <span className="doc-storage-pill">R2</span>
+                <span className="doc-storage-pill">Archivo en línea</span>
               )}
             </div>
             <h2 id="doc-modal-title" style={{ lineHeight: 1.25 }}>
@@ -604,7 +606,7 @@ export const DocumentViewerModal: React.FC<DocumentViewerModalProps> = ({
             </div>
 
             <div className="field">
-              <label>Archivo escaneado (Imagen o PDF — guardado en IndexedDB)</label>
+              <label>Archivo escaneado (Imagen o PDF — guardado en este navegador)</label>
               <div
                 className="dropzone"
                 style={{ marginTop: 4, padding: '16px 14px' }}
@@ -635,7 +637,7 @@ export const DocumentViewerModal: React.FC<DocumentViewerModalProps> = ({
             </div>
 
             <div className="field">
-              <label htmlFor="doc-url-input">Enlace externo (FamilySearch, CEMLA, Drive, R2)</label>
+              <label htmlFor="doc-url-input">Enlace externo (FamilySearch, CEMLA, Drive u otro)</label>
               <input
                 id="doc-url-input"
                 type="url"

@@ -2,10 +2,11 @@ import React, { useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Cloud,
   Download,
   FileJson,
   FileSpreadsheet,
-  Globe,
+  LogIn,
   RefreshCw,
   Sparkles,
   Upload,
@@ -16,6 +17,9 @@ import { downloadTextFile } from '../services/storage';
 
 interface ImportExportViewProps {
   data: FamilyTreeData;
+  isSignedIn: boolean;
+  userEmail?: string | null;
+  onSignIn: () => void;
   onReplaceTree: (next: FamilyTreeData, message: string) => void;
   onMergeTree: (incoming: FamilyTreeData) => void;
   onLoadSample: () => void;
@@ -24,6 +28,9 @@ interface ImportExportViewProps {
 
 export const ImportExportView: React.FC<ImportExportViewProps> = ({
   data,
+  isSignedIn,
+  userEmail,
+  onSignIn,
   onReplaceTree,
   onMergeTree,
   onLoadSample,
@@ -102,8 +109,8 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({
           <div>
             <h1 className="page-title">Importar desde MyHeritage y respaldos</h1>
             <p className="page-subtitle">
-              Traé tu árbol actual en segundos mediante GEDCOM (<code>.ged</code>), mantenelo
-              localmente y exportalo cuando quieras publicarlo en Vercel.
+              Traé tu árbol actual en segundos mediante GEDCOM (<code>.ged</code>), guardalo en tu
+              cuenta y descargá copias de seguridad cuando quieras.
             </p>
           </div>
         </div>
@@ -133,7 +140,7 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({
                 Arrastrá tu archivo <code>.ged</code> o <code>.json</code> aquí
               </div>
               <div style={{ fontSize: 12.5, color: 'var(--ink-muted)', marginTop: 4 }}>
-                o hacé clic para elegirlo desde tu computadora · 100% procesado en tu navegador
+                o hacé clic para elegirlo desde tu computadora
               </div>
               <input
                 ref={fileInputRef}
@@ -228,18 +235,21 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({
                   Hacé clic en <strong>Exportar a GEDCOM</strong> al costado de tu árbol y descargá
                   el archivo <code>.ged</code> (también te llega el enlace por correo).
                 </li>
-                <li>Subí ese archivo <code>.ged</code> acá arriba: tus datos nunca salen de tu dispositivo.</li>
+                <li>
+                  Subí ese archivo <code>.ged</code> acá arriba y guardalo de forma privada en tu
+                  cuenta.
+                </li>
               </ol>
             </div>
           </div>
 
-          {/* Right: Export & Vercel Publish Card */}
+          {/* Right: Export & Sync Card */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
             <div className="surface-card">
               <h2>Exportar y respaldar tu árbol</h2>
               <p style={{ margin: '4px 0 16px', fontSize: 13.5, color: 'var(--ink-secondary)' }}>
-                Todos los cambios se guardan automáticamente en tu navegador (IndexedDB). Descargá
-                copias cuando quieras:
+                Cuando iniciás sesión con Google, tus cambios se guardan automáticamente en tu
+                cuenta privada. También podés descargar copias en cualquier momento:
               </p>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -267,26 +277,32 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({
 
             <div className="surface-card">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <Globe size={18} style={{ color: 'var(--accent-forest)' }} />
-                <h2 style={{ margin: 0 }}>Publicar tu árbol en Vercel</h2>
+                <Cloud size={18} style={{ color: 'var(--accent-forest)' }} />
+                <h2 style={{ margin: 0 }}>Tu árbol sincronizado</h2>
               </div>
-              <p style={{ margin: '8px 0 0', fontSize: 13, color: 'var(--ink-secondary)', lineHeight: 1.6 }}>
-                Podés publicar una versión actualizada para que tu familia la vea desde cualquier
-                dispositivo sin necesidad de pagar base de datos:
-              </p>
-              <ol className="steps-list">
-                <li>
-                  Descargá <code>family-tree.json</code> (con fotos) o tu <code>family-tree.ged</code>.
-                </li>
-                <li>
-                  Guardalo dentro de la carpeta <code>public/</code> del proyecto y hacé{' '}
-                  <code>git push</code>.
-                </li>
-                <li>
-                  <strong>Vercel</strong> despliega automáticamente y carga tu árbol por defecto al
-                  abrir el sitio.
-                </li>
-              </ol>
+              {isSignedIn ? (
+                <p style={{ margin: '8px 0 0', fontSize: 13, color: 'var(--ink-secondary)', lineHeight: 1.6 }}>
+                  Tu cuenta está conectada{userEmail ? ` (${userEmail})` : ''}. Cada cambio en
+                  personas, familias, mapa y referencias documentales se sincroniza de forma privada
+                  en todos tus dispositivos. Los archivos escaneados que subas desde esta pantalla se
+                  conservan localmente en este navegador o mediante enlace externo.
+                </p>
+              ) : (
+                <>
+                  <p style={{ margin: '8px 0 14px', fontSize: 13, color: 'var(--ink-secondary)', lineHeight: 1.6 }}>
+                    Podés explorar libremente el árbol de ejemplo. Al iniciar sesión con Google, tus
+                    cambios y tu archivo importado desde MyHeritage quedan guardados de forma
+                    privada para acceder desde cualquier dispositivo.
+                  </p>
+                  <button
+                    id="btn-io-google-signin"
+                    className="btn btn-primary btn-sm"
+                    onClick={onSignIn}
+                  >
+                    <LogIn size={14} /> Iniciar sesión con Google
+                  </button>
+                </>
+              )}
             </div>
 
             <div className="surface-card">

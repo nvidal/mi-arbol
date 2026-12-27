@@ -1,7 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   Clock,
+  ExternalLink,
   GitBranch,
+  LogIn,
+  LogOut,
   Map as MapIcon,
   Search,
   UploadCloud,
@@ -21,13 +25,20 @@ import type {
   PersonEvent,
 } from './types/genealogy';
 import { createEmptyTree, SAMPLE_FAMILY_TREE } from './data/sampleTree';
+import { deleteDocumentBlob, saveDocumentBlob } from './services/storage';
 import {
-  deleteDocumentBlob,
-  loadBundledPublicTree,
-  loadSavedTree,
-  saveDocumentBlob,
-  saveTree,
-} from './services/storage';
+  auth,
+  getStandaloneUrl,
+  isEmbeddedWebview,
+  redirectLoopbackToLocalhost,
+  signInWithGoogle,
+  signOutUser,
+} from './services/firebase';
+import {
+  loadUserTreeOnce,
+  subscribeUserTree,
+  syncTreeToFirestore,
+} from './services/firestoreTree';
 import {
   addPersonEvent,
   createPersonRecord,
@@ -67,9 +78,14 @@ interface DocModalState {
   instanceKey: number;
 }
 
+type SyncStatus = 'preview' | 'loading' | 'saving' | 'synced' | 'error';
+
 export function App() {
   const [treeData, setTreeData] = useState<FamilyTreeData>(SAMPLE_FAMILY_TREE);
-  const [hydrated, setHydrated] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('preview');
+  const [authFallback, setAuthFallback] = useState<{ message: string; url: string } | null>(null);
+
   const [activeView, setActiveView] = useState<ActiveView>('tree');
   const [focusPersonId, setFocusPersonId] = useState<string | undefined>(
     SAMPLE_FAMILY_TREE.meta.rootPersonId
@@ -92,47 +108,180 @@ export function App() {
   const [searchFocused, setSearchFocused] = useState(false);
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+
   const toastTimerRef = useRef<number | null>(null);
+  const cloudTreeRef = useRef<FamilyTreeData | null>(null);
+  const treeDataRef = useRef<FamilyTreeData>(SAMPLE_FAMILY_TREE);
+  const syncStatusRef = useRef<SyncStatus>('preview');
+
+  useEffect(() => {
+    treeDataRef.current = treeData;
+  }, [treeData]);
+
+  useEffect(() => {
+    syncStatusRef.current = syncStatus;
+  }, [syncStatus]);
 
   const showToast = (msg: string) => {
     setToast(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3600);
   };
 
-  // Load saved IndexedDB tree -> fallback to bundled public/family-tree -> fallback to sample
+  // Redirect 127.0.0.1 -> localhost so Google Sign-In popup uses an authorized origin
   useEffect(() => {
-    let active = true;
-    (async () => {
-      const saved = await loadSavedTree();
-      if (!active) return;
-      if (saved && Object.keys(saved.people).length > 0) {
-        setTreeData(saved);
-        setFocusPersonId(saved.meta.rootPersonId || Object.keys(saved.people)[0]);
-        setHydrated(true);
+    redirectLoopbackToLocalhost();
+  }, []);
+
+  // Gate all Firestore listeners inside onAuthStateChanged — zero unauthenticated reads
+  useEffect(() => {
+    let unsubFirestore: (() => void) | null = null;
+
+    const unsubAuth = onAuthStateChanged(auth, (nextUser) => {
+      if (unsubFirestore) {
+        unsubFirestore();
+        unsubFirestore = null;
+      }
+
+      setUser(nextUser);
+
+      if (!nextUser) {
+        cloudTreeRef.current = null;
+        setSyncStatus('preview');
         return;
       }
 
-      const bundled = await loadBundledPublicTree();
-      if (!active) return;
-      if (bundled && Object.keys(bundled.people).length > 0) {
-        setTreeData(bundled);
-        setFocusPersonId(bundled.meta.rootPersonId || Object.keys(bundled.people)[0]);
-      }
-      setHydrated(true);
-    })();
+      setAuthFallback(null);
+      setSyncStatus('loading');
+
+      unsubFirestore = subscribeUserTree(
+        nextUser.uid,
+        (cloudTree) => {
+          cloudTreeRef.current = cloudTree;
+          if (cloudTree && Object.keys(cloudTree.people).length > 0) {
+            setTreeData(cloudTree);
+            setFocusPersonId((prev) =>
+              prev && cloudTree.people[prev]
+                ? prev
+                : cloudTree.meta.rootPersonId || Object.keys(cloudTree.people)[0]
+            );
+            setSelectedPersonId((prev) => (prev && cloudTree.people[prev] ? prev : undefined));
+          } else if (cloudTree) {
+            setTreeData(cloudTree);
+            setFocusPersonId(cloudTree.meta.rootPersonId);
+            setSelectedPersonId(undefined);
+          }
+          setSyncStatus('synced');
+        },
+        () => {
+          setSyncStatus('error');
+          showToast('No pudimos sincronizar tu árbol en este momento');
+        }
+      );
+    });
+
     return () => {
-      active = false;
+      if (unsubFirestore) unsubFirestore();
+      unsubAuth();
     };
   }, []);
 
-  // Auto-save whenever treeData changes after hydration
-  useEffect(() => {
-    if (!hydrated) return;
-    saveTree(treeData).catch(() => {
-      // Ignore storage quota issues silently
-    });
-  }, [treeData, hydrated]);
+  const ensureSignedIn = async (): Promise<User | null> => {
+    if (auth.currentUser) return auth.currentUser;
+
+    const res = await signInWithGoogle();
+    if (res.user) {
+      setAuthFallback(null);
+      return res.user;
+    }
+
+    if (res.fallbackNeeded || isEmbeddedWebview()) {
+      setAuthFallback({
+        message:
+          res.errorMessage ||
+          'Abrí la aplicación en una pestaña independiente del navegador para iniciar sesión con Google.',
+        url: getStandaloneUrl(),
+      });
+    } else if (res.errorMessage) {
+      showToast(res.errorMessage);
+    }
+    return null;
+  };
+
+  const handleManualSignIn = async () => {
+    const signedIn = await ensureSignedIn();
+    if (signedIn) {
+      showToast('Sesión iniciada con Google');
+    }
+  };
+
+  const handleSignOut = async () => {
+    await signOutUser();
+    cloudTreeRef.current = null;
+    setTreeData(SAMPLE_FAMILY_TREE);
+    setFocusPersonId(SAMPLE_FAMILY_TREE.meta.rootPersonId);
+    setSelectedPersonId(undefined);
+    setSyncStatus('preview');
+    showToast('Sesión cerrada · estás viendo el árbol de ejemplo');
+  };
+
+  const commitTreeChange = async (
+    computeNext: (current: FamilyTreeData) => FamilyTreeData,
+    toastMsg: string,
+    options?: {
+      forceReplace?: boolean;
+      onAfterApply?: (next: FamilyTreeData) => void;
+    }
+  ): Promise<boolean> => {
+    if (auth.currentUser && syncStatusRef.current === 'loading') {
+      showToast('Esperá un instante mientras cargamos tu árbol guardado');
+      return false;
+    }
+
+    const wasSignedOut = !auth.currentUser;
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) return false;
+
+    try {
+      let baseCloud = cloudTreeRef.current;
+      if (wasSignedOut) {
+        setSyncStatus('loading');
+        syncStatusRef.current = 'loading';
+        baseCloud = await loadUserTreeOnce(activeUser.uid);
+        cloudTreeRef.current = baseCloud;
+
+        // Protect an existing cloud tree from being accidentally overwritten by a quick demo edit
+        if (baseCloud && !options?.forceReplace) {
+          setTreeData(baseCloud);
+          const root = baseCloud.meta.rootPersonId || Object.keys(baseCloud.people)[0];
+          setFocusPersonId(root);
+          setSelectedPersonId(undefined);
+          setSyncStatus('synced');
+          showToast('Sesión iniciada · cargamos tu árbol guardado');
+          return false;
+        }
+      }
+
+      const previousTree = treeDataRef.current;
+      const nextTree = computeNext(previousTree);
+      setTreeData(nextTree);
+      options?.onAfterApply?.(nextTree);
+      setSyncStatus('saving');
+
+      await syncTreeToFirestore(activeUser.uid, nextTree, baseCloud);
+      cloudTreeRef.current = nextTree;
+      setSyncStatus('synced');
+      showToast(toastMsg);
+      return true;
+    } catch {
+      if (cloudTreeRef.current) {
+        setTreeData(cloudTreeRef.current);
+      }
+      setSyncStatus('error');
+      showToast('No se pudieron guardar los cambios en tu cuenta');
+      return false;
+    }
+  };
 
   const peopleCount = Object.keys(treeData.people).length;
   const familiesCount = Object.keys(treeData.families).length;
@@ -151,29 +300,37 @@ export function App() {
   }, [treeData.people, quickQuery]);
 
   const handleUpdatePerson = (id: string, updates: Partial<Person>) => {
-    setTreeData((prev) => updatePersonRecord(prev, id, updates));
-    showToast('Perfil actualizado');
+    void commitTreeChange((prev) => updatePersonRecord(prev, id, updates), 'Perfil actualizado');
   };
 
   const handleDeletePerson = (id: string) => {
     const name = getFullName(treeData.people[id]);
-    const next = deletePersonRecord(treeData, id);
-    setTreeData(next);
-    if (focusPersonId === id) {
-      setFocusPersonId(next.meta.rootPersonId);
-    }
-    setSelectedPersonId(undefined);
-    showToast(`Se eliminó a ${name}`);
+    void commitTreeChange(
+      (prev) => deletePersonRecord(prev, id),
+      `Se eliminó a ${name}`,
+      {
+        onAfterApply: (next) => {
+          if (focusPersonId === id) {
+            setFocusPersonId(next.meta.rootPersonId);
+          }
+          setSelectedPersonId(undefined);
+        },
+      }
+    );
   };
 
   const handleUpdateFamily = (familyId: string, updates: Partial<Family>) => {
-    setTreeData((prev) => updateFamilyRecord(prev, familyId, updates));
-    showToast('Datos de unión guardados');
+    void commitTreeChange(
+      (prev) => updateFamilyRecord(prev, familyId, updates),
+      'Datos de unión guardados'
+    );
   };
 
   const handleUnlinkRelation = (familyId: string, personId: string, role: 'partner' | 'child') => {
-    setTreeData((prev) => unlinkFromFamily(prev, familyId, personId, role));
-    showToast('Relación desvinculada');
+    void commitTreeChange(
+      (prev) => unlinkFromFamily(prev, familyId, personId, role),
+      'Relación desvinculada'
+    );
   };
 
   const handleCreateNewPerson = (
@@ -182,23 +339,29 @@ export function App() {
     role?: RelativeRoleToAdd
   ) => {
     const newId = nextId('I', treeData.people);
-    setTreeData((prev) => {
-      const { data: withPerson, person } = createPersonRecord(prev, partial, newId);
-      if (!targetPersonId || !role) {
-        return withPerson;
+    void commitTreeChange(
+      (prev) => {
+        const { data: withPerson, person } = createPersonRecord(prev, partial, newId);
+        if (!targetPersonId || !role) {
+          return withPerson;
+        }
+        if (role === 'father' || role === 'mother') {
+          return linkParent(withPerson, targetPersonId, person.id);
+        }
+        if (role === 'spouse') {
+          return linkSpouse(withPerson, targetPersonId, person.id);
+        }
+        return linkChild(withPerson, targetPersonId, person.id);
+      },
+      'Persona agregada al árbol',
+      {
+        onAfterApply: () => {
+          setModalState({ open: false });
+          setSelectedPersonId(newId);
+          if (!focusPersonId) setFocusPersonId(newId);
+        },
       }
-      if (role === 'father' || role === 'mother') {
-        return linkParent(withPerson, targetPersonId, person.id);
-      }
-      if (role === 'spouse') {
-        return linkSpouse(withPerson, targetPersonId, person.id);
-      }
-      return linkChild(withPerson, targetPersonId, person.id);
-    });
-    setModalState({ open: false });
-    setSelectedPersonId(newId);
-    if (!focusPersonId) setFocusPersonId(newId);
-    showToast('Persona agregada al árbol');
+    );
   };
 
   const handleLinkExisting = (
@@ -206,32 +369,44 @@ export function App() {
     targetPersonId: string,
     role: RelativeRoleToAdd
   ) => {
-    setTreeData((prev) => {
-      if (role === 'father' || role === 'mother') {
-        return linkParent(prev, targetPersonId, existingPersonId);
+    void commitTreeChange(
+      (prev) => {
+        if (role === 'father' || role === 'mother') {
+          return linkParent(prev, targetPersonId, existingPersonId);
+        }
+        if (role === 'spouse') {
+          return linkSpouse(prev, targetPersonId, existingPersonId);
+        }
+        return linkChild(prev, targetPersonId, existingPersonId);
+      },
+      'Relación vinculada',
+      {
+        onAfterApply: () => setModalState({ open: false }),
       }
-      if (role === 'spouse') {
-        return linkSpouse(prev, targetPersonId, existingPersonId);
-      }
-      return linkChild(prev, targetPersonId, existingPersonId);
-    });
-    setModalState({ open: false });
-    showToast('Relación vinculada');
+    );
   };
 
   const handleReplaceTree = (next: FamilyTreeData, message: string) => {
-    setTreeData(next);
-    const root = next.meta.rootPersonId || Object.keys(next.people)[0];
-    setFocusPersonId(root);
-    setSelectedPersonId(undefined);
-    setActiveView('tree');
-    showToast(message);
+    void commitTreeChange(() => next, message, {
+      forceReplace: true,
+      onAfterApply: (applied) => {
+        const root = applied.meta.rootPersonId || Object.keys(applied.people)[0];
+        setFocusPersonId(root);
+        setSelectedPersonId(undefined);
+        setActiveView('tree');
+      },
+    });
   };
 
   const handleMergeTree = (incoming: FamilyTreeData) => {
-    setTreeData((prev) => mergeTreeData(prev, incoming));
-    setActiveView('tree');
-    showToast(`Se fusionaron ${Object.keys(incoming.people).length} personas`);
+    void commitTreeChange(
+      (prev) => mergeTreeData(prev, incoming),
+      `Se fusionaron ${Object.keys(incoming.people).length} personas`,
+      {
+        forceReplace: true,
+        onAfterApply: () => setActiveView('tree'),
+      }
+    );
   };
 
   /* ==================== EVENTS, DOCUMENTS & GEOCODING HANDLERS ==================== */
@@ -264,57 +439,92 @@ export function App() {
     docInput: Partial<EvidenceDocument> & { title: string; category: DocumentCategory },
     target?: DocumentTargetRef,
     blob?: Blob
-  ) => {
-    const existingDocs = treeData.documents || {};
+  ): Promise<boolean> => {
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) return false;
+
+    const existingDocs = treeDataRef.current.documents || {};
     const targetId =
       docInput.id && existingDocs[docInput.id]
         ? docInput.id
         : docInput.id || nextId('S', existingDocs);
 
-    if (blob) {
+    const saved = await commitTreeChange(
+      (prev) => upsertDocument(prev, { ...docInput, id: targetId }, target).data,
+      docInput.id ? 'Documento actualizado' : 'Documento adjuntado'
+    );
+
+    if (saved && blob) {
       await saveDocumentBlob(targetId, blob);
     }
 
-    setTreeData((prev) => upsertDocument(prev, { ...docInput, id: targetId }, target).data);
-    showToast(docInput.id ? 'Documento actualizado' : 'Documento adjuntado');
+    return saved;
   };
 
   const handleLinkDocument = (docId: string, target: DocumentTargetRef) => {
-    setTreeData((prev) => linkDocumentToTarget(prev, docId, target));
-    showToast('Documento vinculado');
+    void commitTreeChange(
+      (prev) => linkDocumentToTarget(prev, docId, target),
+      'Documento vinculado'
+    );
   };
 
   const handleDeleteDocument = async (docId: string) => {
-    await deleteDocumentBlob(docId);
-    setTreeData((prev) => deleteDocumentRecord(prev, docId));
-    showToast('Documento eliminado');
+    const deleted = await commitTreeChange(
+      (prev) => deleteDocumentRecord(prev, docId),
+      'Documento eliminado'
+    );
+    if (deleted) {
+      await deleteDocumentBlob(docId);
+    }
   };
 
   const handleAddPersonEvent = (personId: string, event: Omit<PersonEvent, 'id'>) => {
-    setTreeData((prev) => addPersonEvent(prev, personId, event).data);
-    showToast('Hito registrado');
+    void commitTreeChange(
+      (prev) => addPersonEvent(prev, personId, event).data,
+      'Hito registrado'
+    );
   };
 
   const handleDeletePersonEvent = (personId: string, eventId: string) => {
-    setTreeData((prev) => deletePersonEvent(prev, personId, eventId));
-    showToast('Hito eliminado');
+    void commitTreeChange(
+      (prev) => deletePersonEvent(prev, personId, eventId),
+      'Hito eliminado'
+    );
   };
 
   const handleSavePlaceCoords = (placeKey: string, coords: GeoCoords) => {
-    setTreeData((prev) => setPlaceCoords(prev, placeKey, coords));
-    showToast('Ubicación guardada en el mapa');
+    void commitTreeChange(
+      (prev) => setPlaceCoords(prev, placeKey, coords),
+      'Ubicación guardada en el mapa'
+    );
   };
 
   const commitTitleEdit = () => {
     const clean = titleDraft.trim();
-    if (clean) {
-      setTreeData((prev) => ({
-        ...prev,
-        meta: { ...prev.meta, title: clean, updatedAt: new Date().toISOString() },
-      }));
+    if (clean && clean !== treeData.meta.title) {
+      void commitTreeChange(
+        (prev) => ({
+          ...prev,
+          meta: { ...prev.meta, title: clean, updatedAt: new Date().toISOString() },
+        }),
+        'Nombre del árbol actualizado'
+      );
     }
     setEditingTitle(false);
   };
+
+  const statusLabel =
+    syncStatus === 'preview'
+      ? 'Vista previa'
+      : syncStatus === 'loading'
+        ? 'Cargando...'
+        : syncStatus === 'saving'
+          ? 'Guardando...'
+          : syncStatus === 'synced'
+            ? 'Sincronizado'
+            : 'Error al sincronizar';
+
+  const userInitial = (user?.displayName || user?.email || 'U').trim().charAt(0).toUpperCase();
 
   return (
     <div className="app-shell">
@@ -373,7 +583,10 @@ export function App() {
               <span className="brand-save-status">
                 <span aria-hidden="true">·</span>{' '}
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                  <span className="save-dot" /> Guardado local
+                  <span
+                    className={`save-dot ${syncStatus === 'error' ? 'save-dot-error' : syncStatus === 'preview' ? 'save-dot-preview' : ''}`}
+                  />{' '}
+                  {statusLabel}
                 </span>
               </span>
             </div>
@@ -384,9 +597,7 @@ export function App() {
           <button
             id="nav-tree"
             className={`nav-tab ${activeView === 'tree' ? 'active' : ''}`}
-            onClick={() => {
-              setActiveView('tree');
-            }}
+            onClick={() => setActiveView('tree')}
           >
             <GitBranch size={15} />
             <span>Árbol</span>
@@ -500,6 +711,39 @@ export function App() {
             {mobileSearchOpen ? <X size={16} /> : <Search size={16} />}
           </button>
 
+          {user ? (
+            <div className="auth-user-chip" title={user.email || user.displayName || 'Sesión iniciada'}>
+              {user.photoURL ? (
+                <img src={user.photoURL} alt="" className="auth-avatar" referrerPolicy="no-referrer" />
+              ) : (
+                <span className="auth-avatar auth-avatar-fallback" aria-hidden="true">
+                  {userInitial}
+                </span>
+              )}
+              <button
+                id="btn-signout"
+                type="button"
+                className="btn-icon auth-signout-btn"
+                aria-label="Cerrar sesión"
+                title="Cerrar sesión"
+                onClick={() => void handleSignOut()}
+              >
+                <LogOut size={14} />
+              </button>
+            </div>
+          ) : (
+            <button
+              id="btn-google-signin"
+              type="button"
+              className="btn btn-secondary btn-auth"
+              aria-label="Iniciar sesión con Google"
+              onClick={() => void handleManualSignIn()}
+            >
+              <LogIn size={14} />
+              <span className="auth-btn-label">Entrar</span>
+            </button>
+          )}
+
           <button
             id="btn-new-person"
             className="btn btn-primary"
@@ -507,10 +751,34 @@ export function App() {
             onClick={() => setModalState({ open: true })}
           >
             <UserPlus size={15} />
-            <span>Agregar</span>
+            <span className="add-btn-label">Agregar</span>
           </button>
         </div>
       </header>
+
+      {authFallback && (
+        <div className="auth-fallback-banner" role="alert">
+          <span>{authFallback.message}</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
+            <a
+              href={authFallback.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn btn-primary btn-sm"
+            >
+              <ExternalLink size={13} /> Abrir en el navegador para iniciar sesión
+            </a>
+            <button
+              type="button"
+              className="btn-icon"
+              aria-label="Cerrar aviso"
+              onClick={() => setAuthFallback(null)}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {mobileSearchOpen && (
         <div className="mobile-search-bar">
@@ -630,6 +898,9 @@ export function App() {
         {activeView === 'io' && (
           <ImportExportView
             data={treeData}
+            isSignedIn={Boolean(user)}
+            userEmail={user?.email}
+            onSignIn={() => void handleManualSignIn()}
             onReplaceTree={handleReplaceTree}
             onMergeTree={handleMergeTree}
             onLoadSample={() =>

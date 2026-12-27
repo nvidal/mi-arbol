@@ -1,0 +1,398 @@
+rules_version = '2';
+
+// Assumed Data Model:
+//   Collection /trees/{treeId} (ID: owner Firebase Auth UID)
+//     - ownerId: string (required, immutable, <= 128)
+//     - title: string (required, 1..200)
+//     - subtitle: string (optional, <= 300)
+//     - rootPersonId: string (optional, <= 64)
+//     - source: string (optional, <= 120)
+//     - version: int (required, 1..1000)
+//     - createdAt: timestamp (required, immutable; client Timestamp.now())
+//     - updatedAt: timestamp (required; client Timestamp.now())
+//   Collection /people/{docId} (ID: {uid}_{personId})
+//     - ownerId: string (required, immutable, <= 128)
+//     - treeId: string (required, immutable, == ownerId, <= 128)
+//     - personId: string (required, immutable, 1..64)
+//     - firstName: string (required, 1..120)
+//     - lastName: string (required, 0..120)
+//     - maidenName, nickname: string (optional, <= 120)
+//     - gender: string enum ['M', 'F', 'X', 'U'] (required)
+//     - isLiving: bool (required)
+//     - birth, death, burial: LifeEvent map (optional)
+//     - occupation: string (optional, <= 200)
+//     - residence: string (optional, <= 300)
+//     - bio: string (optional, <= 10000)
+//     - photoUrl: string (optional, normalized http/https with host or data:image base64, <= 250000)
+//     - documentIds: unique list (optional, <= 30)
+//     - createdAt, updatedAt: timestamp (required; createdAt immutable)
+//   Collection /personEvents/{docId} (ID: {uid}_{personId}_{eventId})
+//     - ownerId: string (required, immutable, <= 128)
+//     - treeId: string (required, immutable, == ownerId, <= 128)
+//     - personId: string (required, immutable, 1..64)
+//     - eventId: string (required, immutable, 1..64)
+//     - type: string enum ['emigration', 'immigration', 'residence', 'baptism', 'naturalization', 'other'] (required)
+//     - label, vessel, port: string (optional, <= 120)
+//     - date: string (optional, <= 64)
+//     - place, destinationPlace: string (optional, <= 300)
+//     - coords, destinationCoords: GeoCoords map (optional)
+//     - note: string (optional, <= 2000)
+//     - documentIds: unique list (optional, <= 30)
+//     - createdAt, updatedAt: timestamp (required; createdAt immutable)
+//   Collection /families/{docId} (ID: {uid}_{familyId})
+//     - ownerId: string (required, immutable, <= 128)
+//     - treeId: string (required, immutable, == ownerId, <= 128)
+//     - familyId: string (required, immutable, 1..64)
+//     - partner1Id, partner2Id: string (optional, <= 64)
+//     - childrenIds: unique list (required, <= 30)
+//     - marriage, divorce: LifeEvent map (optional)
+//     - status: string enum ['married', 'partner', 'divorced', 'widowed', 'separated'] (optional)
+//     - createdAt, updatedAt: timestamp (required; createdAt immutable)
+//   Collection /documents/{docId} (ID: {uid}_{documentId})
+//     - ownerId: string (required, immutable, <= 128)
+//     - treeId: string (required, immutable, == ownerId, <= 128)
+//     - documentId: string (required, immutable, 1..64)
+//     - title: string (required, 1..250)
+//     - category: string enum (required)
+//     - date: string (optional, <= 64)
+//     - place, archiveRef: string (optional, <= 300)
+//     - transcription: string (optional, <= 20000)
+//     - externalUrl: string normalized http/https URL with host (optional, <= 2048)
+//     - storageKind: string enum ['none', 'indexeddb', 'external', 'r2'] (required)
+//     - mimeType: string (optional, <= 120)
+//     - fileName: string (optional, <= 255)
+//     - fileSize: int (optional, 0..50000000)
+//     - createdAt, updatedAt: timestamp (required; createdAt immutable)
+//   Collection /places/{docId} (ID: {uid}_{slug-hash})
+//     - ownerId: string (required, immutable, <= 128)
+//     - treeId: string (required, immutable, == ownerId, <= 128)
+//     - placeKey: string lowercase normalized (required, immutable, 1..300)
+//     - lat: number (required, -90..90)
+//     - lng: number (required, -180..180)
+//     - precision: string enum ['exact', 'city', 'region', 'country'] (optional)
+//     - source: string enum ['manual', 'geocoded', 'gedcom', 'preset'] (optional)
+//     - createdAt, updatedAt: timestamp (required; createdAt immutable)
+//
+// Access Matrix (single-owner private data; default deny everywhere else):
+//   - /trees/{treeId}: get owner only (also allows own non-existent doc check where treeId == uid); list owner only; create/update/delete owner only (treeId == uid && ownerId == uid)
+//   - /people/{docId}, /personEvents/{docId}, /families/{docId}, /documents/{docId}, /places/{docId}:
+//       get/list/update/delete owner only (resource.data.ownerId == uid);
+//       create owner only (hasOwnerDocIdPrefix(docId) && ownerId == uid && treeId == uid)
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isDocOwner() {
+      return isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    function isIncomingOwner() {
+      return isAuthenticated() && request.resource.data.ownerId == request.auth.uid;
+    }
+
+    function hasOwnerDocIdPrefix(docId) {
+      return docId.size() > request.auth.uid.size() + 1
+        && docId.size() <= 200
+        && docId[0:request.auth.uid.size() + 1] == request.auth.uid + '_';
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidUniqueIdList(val, maxItems) {
+      return val is list
+        && val.size() <= maxItems
+        && val.toSet().size() == val.size();
+    }
+
+    function isValidUrl(url) {
+      return url is string && url.size() <= 2048
+        && (url.matches('^https://[^/ ]+.*') || url.matches('^http://[^/ ]+.*'));
+    }
+
+    function isValidPhotoUrl(url) {
+      return url is string && url.size() <= 250000
+        && (url.matches('^https://[^/ ]+.*')
+          || url.matches('^http://[^/ ]+.*')
+          || url.matches('^data:image/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$'));
+    }
+
+    function isValidGeoCoords(c) {
+      return c is map
+        && hasRequiredFields(c, ['lat', 'lng'])
+        && hasOnlyAllowedFields(c, ['lat', 'lng', 'precision', 'source'])
+        && c.lat is number && c.lat >= -90 && c.lat <= 90
+        && c.lng is number && c.lng >= -180 && c.lng <= 180
+        && (!('precision' in c) || (c.precision is string && c.precision in ['exact', 'city', 'region', 'country']))
+        && (!('source' in c) || (c.source is string && c.source in ['manual', 'geocoded', 'gedcom', 'preset']));
+    }
+
+    function isValidLifeEvent(ev) {
+      return ev is map
+        && hasOnlyAllowedFields(ev, ['date', 'place', 'coords', 'note', 'documentIds'])
+        && isValidOptionalString(ev, 'date', 64)
+        && isValidOptionalString(ev, 'place', 300)
+        && isValidOptionalString(ev, 'note', 2000)
+        && (!('coords' in ev) || isValidGeoCoords(ev.coords))
+        && (!('documentIds' in ev) || isValidUniqueIdList(ev.documentIds, 30));
+    }
+
+    function isValidTree(data) {
+      return hasRequiredFields(data, ['ownerId', 'title', 'version', 'createdAt', 'updatedAt'])
+        && hasOnlyAllowedFields(data, [
+          'ownerId', 'title', 'subtitle', 'rootPersonId', 'source',
+          'version', 'createdAt', 'updatedAt'
+        ])
+        && isValidString(data.ownerId, 1, 128)
+        && isValidString(data.title, 1, 200)
+        && isValidOptionalString(data, 'subtitle', 300)
+        && isValidOptionalString(data, 'rootPersonId', 64)
+        && isValidOptionalString(data, 'source', 120)
+        && data.version is int && data.version >= 1 && data.version <= 1000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPerson(data) {
+      return hasRequiredFields(data, [
+          'ownerId', 'treeId', 'personId', 'firstName', 'lastName',
+          'gender', 'isLiving', 'createdAt', 'updatedAt'
+        ])
+        && hasOnlyAllowedFields(data, [
+          'ownerId', 'treeId', 'personId', 'firstName', 'lastName',
+          'maidenName', 'nickname', 'gender', 'isLiving',
+          'birth', 'death', 'burial', 'occupation', 'residence',
+          'bio', 'photoUrl', 'documentIds',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidString(data.ownerId, 1, 128)
+        && isValidString(data.treeId, 1, 128)
+        && data.treeId == data.ownerId
+        && isValidString(data.personId, 1, 64)
+        && isValidString(data.firstName, 1, 120)
+        && isValidString(data.lastName, 0, 120)
+        && isValidOptionalString(data, 'maidenName', 120)
+        && isValidOptionalString(data, 'nickname', 120)
+        && data.gender is string && data.gender in ['M', 'F', 'X', 'U']
+        && data.isLiving is bool
+        && (!('birth' in data) || isValidLifeEvent(data.birth))
+        && (!('death' in data) || isValidLifeEvent(data.death))
+        && (!('burial' in data) || isValidLifeEvent(data.burial))
+        && isValidOptionalString(data, 'occupation', 200)
+        && isValidOptionalString(data, 'residence', 300)
+        && isValidOptionalString(data, 'bio', 10000)
+        && (!('photoUrl' in data) || isValidPhotoUrl(data.photoUrl))
+        && (!('documentIds' in data) || isValidUniqueIdList(data.documentIds, 30))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPersonEvent(data) {
+      return hasRequiredFields(data, [
+          'ownerId', 'treeId', 'personId', 'eventId', 'type', 'createdAt', 'updatedAt'
+        ])
+        && hasOnlyAllowedFields(data, [
+          'ownerId', 'treeId', 'personId', 'eventId', 'type', 'label',
+          'date', 'place', 'coords', 'destinationPlace', 'destinationCoords',
+          'vessel', 'port', 'note', 'documentIds', 'createdAt', 'updatedAt'
+        ])
+        && isValidString(data.ownerId, 1, 128)
+        && isValidString(data.treeId, 1, 128)
+        && data.treeId == data.ownerId
+        && isValidString(data.personId, 1, 64)
+        && isValidString(data.eventId, 1, 64)
+        && data.type is string
+        && data.type in ['emigration', 'immigration', 'residence', 'baptism', 'naturalization', 'other']
+        && isValidOptionalString(data, 'label', 120)
+        && isValidOptionalString(data, 'date', 64)
+        && isValidOptionalString(data, 'place', 300)
+        && (!('coords' in data) || isValidGeoCoords(data.coords))
+        && isValidOptionalString(data, 'destinationPlace', 300)
+        && (!('destinationCoords' in data) || isValidGeoCoords(data.destinationCoords))
+        && isValidOptionalString(data, 'vessel', 120)
+        && isValidOptionalString(data, 'port', 120)
+        && isValidOptionalString(data, 'note', 2000)
+        && (!('documentIds' in data) || isValidUniqueIdList(data.documentIds, 30))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFamily(data) {
+      return hasRequiredFields(data, [
+          'ownerId', 'treeId', 'familyId', 'childrenIds', 'createdAt', 'updatedAt'
+        ])
+        && hasOnlyAllowedFields(data, [
+          'ownerId', 'treeId', 'familyId', 'partner1Id', 'partner2Id',
+          'childrenIds', 'marriage', 'divorce', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidString(data.ownerId, 1, 128)
+        && isValidString(data.treeId, 1, 128)
+        && data.treeId == data.ownerId
+        && isValidString(data.familyId, 1, 64)
+        && isValidOptionalString(data, 'partner1Id', 64)
+        && isValidOptionalString(data, 'partner2Id', 64)
+        && isValidUniqueIdList(data.childrenIds, 30)
+        && (!('marriage' in data) || isValidLifeEvent(data.marriage))
+        && (!('divorce' in data) || isValidLifeEvent(data.divorce))
+        && (!('status' in data) || (data.status is string && data.status in ['married', 'partner', 'divorced', 'widowed', 'separated']))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDocument(data) {
+      return hasRequiredFields(data, [
+          'ownerId', 'treeId', 'documentId', 'title', 'category',
+          'storageKind', 'createdAt', 'updatedAt'
+        ])
+        && hasOnlyAllowedFields(data, [
+          'ownerId', 'treeId', 'documentId', 'title', 'category',
+          'date', 'place', 'archiveRef', 'transcription', 'externalUrl',
+          'storageKind', 'mimeType', 'fileName', 'fileSize',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidString(data.ownerId, 1, 128)
+        && isValidString(data.treeId, 1, 128)
+        && data.treeId == data.ownerId
+        && isValidString(data.documentId, 1, 64)
+        && isValidString(data.title, 1, 250)
+        && data.category is string
+        && data.category in [
+          'birth_cert', 'death_cert', 'marriage_cert', 'baptism',
+          'passenger_list', 'immigration', 'census', 'photo', 'other'
+        ]
+        && isValidOptionalString(data, 'date', 64)
+        && isValidOptionalString(data, 'place', 300)
+        && isValidOptionalString(data, 'archiveRef', 300)
+        && isValidOptionalString(data, 'transcription', 20000)
+        && (!('externalUrl' in data) || isValidUrl(data.externalUrl))
+        && data.storageKind is string && data.storageKind in ['none', 'indexeddb', 'external', 'r2']
+        && isValidOptionalString(data, 'mimeType', 120)
+        && isValidOptionalString(data, 'fileName', 255)
+        && (!('fileSize' in data) || (data.fileSize is int && data.fileSize >= 0 && data.fileSize <= 50000000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPlace(data) {
+      return hasRequiredFields(data, [
+          'ownerId', 'treeId', 'placeKey', 'lat', 'lng', 'createdAt', 'updatedAt'
+        ])
+        && hasOnlyAllowedFields(data, [
+          'ownerId', 'treeId', 'placeKey', 'lat', 'lng',
+          'precision', 'source', 'createdAt', 'updatedAt'
+        ])
+        && isValidString(data.ownerId, 1, 128)
+        && isValidString(data.treeId, 1, 128)
+        && data.treeId == data.ownerId
+        && isValidString(data.placeKey, 1, 300)
+        && data.lat is number && data.lat >= -90 && data.lat <= 90
+        && data.lng is number && data.lng >= -180 && data.lng <= 180
+        && (!('precision' in data) || (data.precision is string && data.precision in ['exact', 'city', 'region', 'country']))
+        && (!('source' in data) || (data.source is string && data.source in ['manual', 'geocoded', 'gedcom', 'preset']))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /trees/{treeId} {
+      allow get: if isAuthenticated()
+        && ((resource == null && treeId == request.auth.uid)
+          || (resource != null && resource.data.ownerId == request.auth.uid));
+      allow list: if isDocOwner();
+      allow create: if isIncomingOwner()
+        && treeId == request.auth.uid
+        && isValidTree(request.resource.data);
+      allow update: if isDocOwner()
+        && isIncomingOwner()
+        && treeId == request.auth.uid
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt'])
+        && isValidTree(request.resource.data);
+      allow delete: if isDocOwner() && treeId == request.auth.uid;
+    }
+
+    match /people/{docId} {
+      allow get, list: if isDocOwner();
+      allow create: if isIncomingOwner()
+        && hasOwnerDocIdPrefix(docId)
+        && isValidPerson(request.resource.data);
+      allow update: if isDocOwner()
+        && isIncomingOwner()
+        && areImmutableFieldsUnchanged(['ownerId', 'treeId', 'personId', 'createdAt'])
+        && isValidPerson(request.resource.data);
+      allow delete: if isDocOwner();
+    }
+
+    match /personEvents/{docId} {
+      allow get, list: if isDocOwner();
+      allow create: if isIncomingOwner()
+        && hasOwnerDocIdPrefix(docId)
+        && isValidPersonEvent(request.resource.data);
+      allow update: if isDocOwner()
+        && isIncomingOwner()
+        && areImmutableFieldsUnchanged(['ownerId', 'treeId', 'personId', 'eventId', 'createdAt'])
+        && isValidPersonEvent(request.resource.data);
+      allow delete: if isDocOwner();
+    }
+
+    match /families/{docId} {
+      allow get, list: if isDocOwner();
+      allow create: if isIncomingOwner()
+        && hasOwnerDocIdPrefix(docId)
+        && isValidFamily(request.resource.data);
+      allow update: if isDocOwner()
+        && isIncomingOwner()
+        && areImmutableFieldsUnchanged(['ownerId', 'treeId', 'familyId', 'createdAt'])
+        && isValidFamily(request.resource.data);
+      allow delete: if isDocOwner();
+    }
+
+    match /documents/{docId} {
+      allow get, list: if isDocOwner();
+      allow create: if isIncomingOwner()
+        && hasOwnerDocIdPrefix(docId)
+        && isValidDocument(request.resource.data);
+      allow update: if isDocOwner()
+        && isIncomingOwner()
+        && areImmutableFieldsUnchanged(['ownerId', 'treeId', 'documentId', 'createdAt'])
+        && isValidDocument(request.resource.data);
+      allow delete: if isDocOwner();
+    }
+
+    match /places/{docId} {
+      allow get, list: if isDocOwner();
+      allow create: if isIncomingOwner()
+        && hasOwnerDocIdPrefix(docId)
+        && isValidPlace(request.resource.data);
+      allow update: if isDocOwner()
+        && isIncomingOwner()
+        && areImmutableFieldsUnchanged(['ownerId', 'treeId', 'placeKey', 'createdAt'])
+        && isValidPlace(request.resource.data);
+      allow delete: if isDocOwner();
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -257,7 +257,7 @@ export async function loadBundledPublicTree(): Promise<FamilyTreeData | null> {
   return null;
 }
 
-export function compressImageFile(file: File, maxSize = 420): Promise<string> {
+export function compressImageFile(file: File, maxSize = 360): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -280,7 +280,7 @@ export function compressImageFile(file: File, maxSize = 420): Promise<string> {
           return;
         }
         ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', 0.84));
+        resolve(canvas.toDataURL('image/jpeg', 0.78));
       };
       img.onerror = () => reject(new Error('Archivo de imagen inválido'));
       img.src = reader.result as string;

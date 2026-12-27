@@ -1,0 +1,158 @@
+{
+  "entities": {
+    "TreeRecord": {
+      "title": "TreeRecord",
+      "description": "Metadata for a user's family tree.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Owner Firebase Auth UID (immutable).", "maxLength": 128 },
+        "title": { "type": "string", "description": "Display title of the family tree.", "maxLength": 200 },
+        "subtitle": { "type": "string", "description": "Optional subtitle.", "maxLength": 300 },
+        "rootPersonId": { "type": "string", "description": "Default focus person ID.", "maxLength": 64 },
+        "source": { "type": "string", "description": "Origin label (e.g., MyHeritage GEDCOM).", "maxLength": 120 },
+        "version": { "type": "integer", "description": "Schema version (1..1000)." },
+        "createdAt": { "type": "timestamp", "description": "Immutable creation timestamp." },
+        "updatedAt": { "type": "timestamp", "description": "Last update timestamp." }
+      },
+      "required": ["ownerId", "title", "version", "createdAt", "updatedAt"]
+    },
+    "PersonRecord": {
+      "title": "PersonRecord",
+      "description": "An individual in a user's family tree.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Owner Firebase Auth UID (immutable).", "maxLength": 128 },
+        "treeId": { "type": "string", "description": "Parent tree ID (immutable, == ownerId).", "maxLength": 128 },
+        "personId": { "type": "string", "description": "GEDCOM/internal person ID (immutable).", "maxLength": 64 },
+        "firstName": { "type": "string", "description": "Given name(s).", "maxLength": 120 },
+        "lastName": { "type": "string", "description": "Surname(s).", "maxLength": 120 },
+        "maidenName": { "type": "string", "description": "Optional maiden name.", "maxLength": 120 },
+        "nickname": { "type": "string", "description": "Optional nickname.", "maxLength": 120 },
+        "gender": { "type": "string", "description": "One of M, F, X, U." },
+        "isLiving": { "type": "boolean", "description": "Whether person is living." },
+        "birth": { "type": "object", "description": "Optional LifeEvent map." },
+        "death": { "type": "object", "description": "Optional LifeEvent map." },
+        "burial": { "type": "object", "description": "Optional LifeEvent map." },
+        "occupation": { "type": "string", "description": "Optional occupation.", "maxLength": 200 },
+        "residence": { "type": "string", "description": "Optional residence place.", "maxLength": 300 },
+        "bio": { "type": "string", "description": "Optional biography/notes.", "maxLength": 10000 },
+        "photoUrl": { "type": "string", "description": "Optional compact portrait data URL or http/https URL.", "maxLength": 250000 },
+        "documentIds": { "type": "array", "description": "Optional unique linked evidence document IDs (max 30)." },
+        "createdAt": { "type": "timestamp", "description": "Immutable creation timestamp." },
+        "updatedAt": { "type": "timestamp", "description": "Last update timestamp." }
+      },
+      "required": ["ownerId", "treeId", "personId", "firstName", "lastName", "gender", "isLiving", "createdAt", "updatedAt"]
+    },
+    "PersonEventRecord": {
+      "title": "PersonEventRecord",
+      "description": "A life or migration event belonging to a person record.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Owner Firebase Auth UID (immutable).", "maxLength": 128 },
+        "treeId": { "type": "string", "description": "Parent tree ID (immutable, == ownerId).", "maxLength": 128 },
+        "personId": { "type": "string", "description": "Owning person ID (immutable).", "maxLength": 64 },
+        "eventId": { "type": "string", "description": "Event ID within the person (immutable).", "maxLength": 64 },
+        "type": { "type": "string", "description": "One of emigration, immigration, residence, baptism, naturalization, other." },
+        "label": { "type": "string", "description": "Optional custom event label.", "maxLength": 120 },
+        "date": { "type": "string", "description": "Optional historical date.", "maxLength": 64 },
+        "place": { "type": "string", "description": "Optional origin/event place.", "maxLength": 300 },
+        "coords": { "type": "object", "description": "Optional origin GeoCoords map." },
+        "destinationPlace": { "type": "string", "description": "Optional destination place.", "maxLength": 300 },
+        "destinationCoords": { "type": "object", "description": "Optional destination GeoCoords map." },
+        "vessel": { "type": "string", "description": "Optional ship/vessel name.", "maxLength": 120 },
+        "port": { "type": "string", "description": "Optional port name.", "maxLength": 120 },
+        "note": { "type": "string", "description": "Optional notes.", "maxLength": 2000 },
+        "documentIds": { "type": "array", "description": "Optional unique linked evidence document IDs (max 30)." },
+        "createdAt": { "type": "timestamp", "description": "Immutable creation timestamp." },
+        "updatedAt": { "type": "timestamp", "description": "Last update timestamp." }
+      },
+      "required": ["ownerId", "treeId", "personId", "eventId", "type", "createdAt", "updatedAt"]
+    },
+    "FamilyRecord": {
+      "title": "FamilyRecord",
+      "description": "A union/family record linking partners and children.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Owner Firebase Auth UID (immutable).", "maxLength": 128 },
+        "treeId": { "type": "string", "description": "Parent tree ID (immutable, == ownerId).", "maxLength": 128 },
+        "familyId": { "type": "string", "description": "GEDCOM/internal family ID (immutable).", "maxLength": 64 },
+        "partner1Id": { "type": "string", "description": "Optional partner 1 person ID.", "maxLength": 64 },
+        "partner2Id": { "type": "string", "description": "Optional partner 2 person ID.", "maxLength": 64 },
+        "childrenIds": { "type": "array", "description": "Unique list of child person IDs (max 30)." },
+        "marriage": { "type": "object", "description": "Optional marriage LifeEvent map." },
+        "divorce": { "type": "object", "description": "Optional divorce LifeEvent map." },
+        "status": { "type": "string", "description": "One of married, partner, divorced, widowed, separated." },
+        "createdAt": { "type": "timestamp", "description": "Immutable creation timestamp." },
+        "updatedAt": { "type": "timestamp", "description": "Last update timestamp." }
+      },
+      "required": ["ownerId", "treeId", "familyId", "childrenIds", "createdAt", "updatedAt"]
+    },
+    "EvidenceDocumentRecord": {
+      "title": "EvidenceDocumentRecord",
+      "description": "Metadata and transcription for a documentary evidence source.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Owner Firebase Auth UID (immutable).", "maxLength": 128 },
+        "treeId": { "type": "string", "description": "Parent tree ID (immutable, == ownerId).", "maxLength": 128 },
+        "documentId": { "type": "string", "description": "GEDCOM/internal source ID (immutable).", "maxLength": 64 },
+        "title": { "type": "string", "description": "Document title.", "maxLength": 250 },
+        "category": { "type": "string", "description": "One of birth_cert, death_cert, marriage_cert, baptism, passenger_list, immigration, census, photo, other." },
+        "date": { "type": "string", "description": "Optional historical date.", "maxLength": 64 },
+        "place": { "type": "string", "description": "Optional place.", "maxLength": 300 },
+        "archiveRef": { "type": "string", "description": "Optional archive/folio reference.", "maxLength": 300 },
+        "transcription": { "type": "string", "description": "Optional archival transcription.", "maxLength": 20000 },
+        "externalUrl": { "type": "string", "description": "Optional http/https link to scanned document.", "maxLength": 2048 },
+        "storageKind": { "type": "string", "description": "One of none, indexeddb, external, r2." },
+        "mimeType": { "type": "string", "description": "Optional MIME type.", "maxLength": 120 },
+        "fileName": { "type": "string", "description": "Optional file name.", "maxLength": 255 },
+        "fileSize": { "type": "integer", "description": "Optional file size in bytes (0..50000000)." },
+        "createdAt": { "type": "timestamp", "description": "Immutable creation timestamp." },
+        "updatedAt": { "type": "timestamp", "description": "Last update timestamp." }
+      },
+      "required": ["ownerId", "treeId", "documentId", "title", "category", "storageKind", "createdAt", "updatedAt"]
+    },
+    "PlaceCoordsRecord": {
+      "title": "PlaceCoordsRecord",
+      "description": "Cached geocoded coordinates for a normalized lowercase place key.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Owner Firebase Auth UID (immutable).", "maxLength": 128 },
+        "treeId": { "type": "string", "description": "Parent tree ID (immutable, == ownerId).", "maxLength": 128 },
+        "placeKey": { "type": "string", "description": "Normalized lowercase place string (immutable).", "maxLength": 300 },
+        "lat": { "type": "number", "description": "Latitude (-90..90)." },
+        "lng": { "type": "number", "description": "Longitude (-180..180)." },
+        "precision": { "type": "string", "description": "One of exact, city, region, country." },
+        "source": { "type": "string", "description": "One of manual, geocoded, gedcom, preset." },
+        "createdAt": { "type": "timestamp", "description": "Immutable creation timestamp." },
+        "updatedAt": { "type": "timestamp", "description": "Last update timestamp." }
+      },
+      "required": ["ownerId", "treeId", "placeKey", "lat", "lng", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/trees/{treeId}": {
+      "schema": "TreeRecord",
+      "description": "Family tree metadata scoped to ownerId."
+    },
+    "/people/{docId}": {
+      "schema": "PersonRecord",
+      "description": "Individual person records scoped to ownerId with {uid}_ docId prefix."
+    },
+    "/personEvents/{docId}": {
+      "schema": "PersonEventRecord",
+      "description": "Individual life/migration events scoped to ownerId with {uid}_ docId prefix."
+    },
+    "/families/{docId}": {
+      "schema": "FamilyRecord",
+      "description": "Family union records scoped to ownerId with {uid}_ docId prefix."
+    },
+    "/documents/{docId}": {
+      "schema": "EvidenceDocumentRecord",
+      "description": "Documentary evidence metadata scoped to ownerId with {uid}_ docId prefix."
+    },
+    "/places/{docId}": {
+      "schema": "PlaceCoordsRecord",
+      "description": "Saved geocoding coordinates scoped to ownerId with {uid}_ docId prefix."
+    }
+  }
+}
